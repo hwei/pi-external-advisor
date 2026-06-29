@@ -1,3 +1,22 @@
+## [0.3.0-other-agent] - 2026-06-29
+
+:
+- Fork of pi-advisor that replaces pi's built-in LLM provider with an external agent CLI.
+- `execSync()` call to external CLI (Codex, Claude, OpenCode) replaces `completeSimple()`.
+- CLI backend selection: `/advisor on codex|claude|opencode`.
+- JSONL output parsing for Codex CLI's `--json` output format.
+- Configurable `cliCommand`, `cliArgs`, and `timeoutMs` settings.
+
+:
+- `AdvisorConfig`: removed `provider`, `model`, `maxTokens`, `reasoning`; added `cliCommand`, `cliArgs`, `timeoutMs`.
+- Removed `@earendil-works/pi-ai` dependency — no longer calls `completeSimple()`.
+- Removed `ctx.modelRegistry.find()` and API key/header auth checks.
+- TUI rendering now shows CLI name + elapsed duration instead of token counts.
+- `/advisor on` now accepts CLI backend names instead of provider/model IDs.
+- Config display shows CLI command string instead of provider/model.
+
+:
+- Error handling shows elapsed time on CLI execution failures.
 # Changelog
 
 All notable changes to this project will be documented in this file.

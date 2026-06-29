@@ -1,12 +1,9 @@
 /**
- * Advisor Extension
+ * Advisor Extension — External Agent Variant
  *
- * Registers an LLM-callable tool named `advisor` that allows the executor model
- * to consult a stronger "advisor" model for strategic guidance on complex decisions.
- *
- * Design follows the advisor tool pattern: the executor keeps doing the work and
- * only calls the advisor when it needs strategic guidance — not for syntax-level
- * questions or routine implementation steps.
+ * Fork of pi-advisor that replaces pi's built-in LLM provider call with an
+ * external agent CLI (Codex CLI, Claude CLI, OpenCode, etc.) for strategic
+ * guidance on complex decisions.
  *
  * The advisor:
  * - Sees a curated transcript plus the executor's current system prompt
@@ -15,15 +12,15 @@
  * - Is invoked at the executor's discretion
  *
  * Commands:
- * - /advisor on [provider/model] — Enable advisor tool (persists to config)
- * - /advisor off                 — Disable advisor tool (persists to config)
- * - /advisor config [key=value]  — Show/edit advisor configuration
- * - /advisor                     — Show status or manually trigger consultation
+ * - /advisor on [cli]        — Enable advisor tool with specified CLI (persists to config)
+ * - /advisor off              — Disable advisor tool (persists to config)
+ * - /advisor config [key=val] — Show/edit advisor configuration
+ * - /advisor                  — Show status or manually trigger consultation
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { execSync } from "node:child_process";
 import { dirname, join } from "path";
-import { completeSimple, type Message, type TextContent, type ThinkingContent, type ThinkingLevel } from "@earendil-works/pi-ai";
 import { getAgentDir, keyHint, type ExtensionAPI, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { buildAdvisorMessages } from "./src/advisor-messages.ts";
 import {
@@ -40,18 +37,16 @@ import { Type } from "typebox";
 
 interface AdvisorConfig {
 	enabled: boolean;
-	provider: string;
-	model: string;
+	cliCommand: string;       // "codex" | "claude" | "opencode" | custom path
+	cliArgs: string[];        // ["exec", "--sandbox", "read-only", "-"]
+	timeoutMs: number;
 	maxUsesPerRun: number;
-	maxTokens: number;
-	reasoning: ThinkingLevel;
 	maxContextMessages: number;
 }
 
 interface AdvisorUsage {
-	inputTokens: number;
-	outputTokens: number;
-	model: string;
+	elapsedMs: number;
+	cliCommand: string;
 }
 
 interface AdvisorDetails {
@@ -62,22 +57,25 @@ interface AdvisorDetails {
 	message?: string;
 }
 
+const VALID_CLI_COMMANDS = ["codex", "claude", "opencode"];
+
+const CLI_COMMANDS: Record<string, { cmd: string; jsonl: boolean }> = {
+	codex:   { cmd: "codex exec --sandbox read-only -",       jsonl: true },
+	claude:  { cmd: "claude -p",                               jsonl: false },
+	opencode:{ cmd: "opencode exec --sandbox read-only -",     jsonl: true },
+};
+
 const DEFAULT_CONFIG: AdvisorConfig = {
 	enabled: false,
-	provider: "anthropic",
-	model: "claude-fable-5",
+	cliCommand: "codex",
+	cliArgs: ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"],
+	timeoutMs: 300_000,
 	maxUsesPerRun: 3,
-	// Adaptive-thinking models count thinking tokens against the output cap;
-	// 8k left too little room for the actual advice at reasoning=high.
-	maxTokens: 16384,
-	reasoning: "high",
 	maxContextMessages: 18,
 };
 
 const MAX_SYSTEM_PROMPT_CHARS = 12000;
 const RECENT_TOOL_SUMMARY_COUNT = 8;
-
-const VALID_REASONING_LEVELS: ThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh"];
 
 const ADVISOR_SYSTEM_PROMPT = `You are a senior engineering advisor. The executor model is doing the work; you observe the transcript and provide strategic guidance when consulted.
 
@@ -112,11 +110,10 @@ function loadConfig(): AdvisorConfig {
 		const raw = JSON.parse(readFileSync(path, "utf-8"));
 		return {
 			enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled,
-			provider: typeof raw.provider === "string" ? raw.provider : DEFAULT_CONFIG.provider,
-			model: typeof raw.model === "string" ? raw.model : DEFAULT_CONFIG.model,
+			cliCommand: typeof raw.cliCommand === "string" ? raw.cliCommand : DEFAULT_CONFIG.cliCommand,
+			cliArgs: Array.isArray(raw.cliArgs) ? raw.cliArgs : DEFAULT_CONFIG.cliArgs,
+			timeoutMs: typeof raw.timeoutMs === "number" ? raw.timeoutMs : DEFAULT_CONFIG.timeoutMs,
 			maxUsesPerRun: typeof raw.maxUsesPerRun === "number" ? raw.maxUsesPerRun : DEFAULT_CONFIG.maxUsesPerRun,
-			maxTokens: typeof raw.maxTokens === "number" ? raw.maxTokens : DEFAULT_CONFIG.maxTokens,
-			reasoning: VALID_REASONING_LEVELS.includes(raw.reasoning) ? raw.reasoning : DEFAULT_CONFIG.reasoning,
 			maxContextMessages: typeof raw.maxContextMessages === "number" ? raw.maxContextMessages : DEFAULT_CONFIG.maxContextMessages,
 		};
 	} catch {
@@ -131,11 +128,9 @@ function saveConfig(config: AdvisorConfig): void {
 	writeFileSync(path, JSON.stringify(config, null, 2), "utf-8");
 }
 
-function formatTokens(count: number): string {
-	if (count < 1000) return count.toString();
-	if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
-	if (count < 1000000) return `${Math.round(count / 1000)}k`;
-	return `${(count / 1000000).toFixed(1)}M`;
+function getCliString(config: AdvisorConfig): string {
+	// Always use cliCommand + cliArgs from config, so user customizations (e.g. --skip-git-repo-check) take effect.
+	return [config.cliCommand, ...config.cliArgs].join(" ");
 }
 
 const STAGE_LABELS: Record<AdvisorStage, string> = {
@@ -184,8 +179,6 @@ function buildRecentToolActivity(events: RunToolEvent[]): string {
 		.join("\n");
 }
 
-// Stage specifics live in the final context message next to the freshest
-// evidence (see buildAdvisorMessages); the system prompt stays stage-agnostic.
 function buildAdvisorPrompt(executorSystemPrompt: string, activeToolsSummary: string): string {
 	const trimmedSystemPrompt = executorSystemPrompt.trim();
 	const boundedSystemPrompt = trimmedSystemPrompt.length > MAX_SYSTEM_PROMPT_CHARS
@@ -209,6 +202,43 @@ function buildPreview(text: string, lines: number): { preview: string; truncated
 	return { preview: `${split.slice(0, lines).join("\n")}\n…`, truncated: true };
 }
 
+function parseJsonlOutput(rawOutput: string): string {
+	const lines = rawOutput.trim().split("\n");
+	for (const line of lines) {
+		try {
+			const event = JSON.parse(line);
+			if (event.type === "item.completed" && event.item?.type === "agent_message") {
+				return event.item.text || "";
+			}
+		} catch {
+			continue;
+		}
+	}
+	// Fallback: return raw output trimmed
+	return rawOutput.trim();
+}
+
+function buildFullPromptText(advisorPrompt: string, advisorMessages: unknown[]): string {
+	let result = `=== User ===\n${advisorPrompt}`;
+
+	for (const msg of advisorMessages) {
+		const m = msg as { role?: string; content?: unknown };
+		const role = m?.role === "assistant" ? "Assistant" : "User";
+		let text = "";
+		if (Array.isArray(m?.content)) {
+			text = (m.content as Array<{ type?: string; text?: string }>)
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
+		} else if (typeof m?.content === "string") {
+			text = m.content;
+		}
+		result += `\n\n=== ${role} ===\n${text}`;
+	}
+
+	return result;
+}
+
 export default function advisorExtension(pi: ExtensionAPI) {
 	let config = loadConfig();
 	let usesThisRun = 0;
@@ -220,8 +250,6 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		ctx.ui.setStatus("advisor-nudge", undefined);
 	});
 
-	// tool_result carries the tool input and typed details directly, so no
-	// tool_execution_start/end bookkeeping is needed.
 	pi.on("tool_result", async (event, ctx) => {
 		if (event.toolName === "advisor") return;
 		runToolEvents.push(summarizeToolResult(event));
@@ -251,9 +279,9 @@ export default function advisorExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "advisor",
 		label: "Consult advisor",
-		description: `Consult a stronger model for strategic guidance. Returns a verdict (On track / Course-correct / Not done yet) plus numbered action items.
+		description: `Consult an external agent (${config.cliCommand}) for strategic guidance. Returns a verdict (On track / Course-correct / Not done yet) plus numbered action items.
 The advisor sees the conversation transcript, your system prompt, and recent tool activity. It cannot call tools.`,
-		promptSnippet: "advisor({ stage? }): consult stronger model for strategic guidance → verdict + action items",
+		promptSnippet: "advisor({ stage? }): consult external agent for strategic guidance → verdict + action items",
 		promptGuidelines: [
 			"Call advisor({ stage: 'initial' }) for non-trivial tasks after 2-3 reads, before committing to an approach",
 			"Call advisor({ stage: 'recovery' }) when stuck, confused, or after a failed attempt",
@@ -277,23 +305,6 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 				};
 			}
 
-			const model = ctx.modelRegistry.find(config.provider, config.model);
-			if (!model) {
-				return {
-					content: [{ type: "text", text: `Advisor model ${config.provider}/${config.model} not found. Continue without advice.` }],
-					details: { error: "model_not_found", callNumber: usesThisRun } as AdvisorDetails,
-				};
-			}
-
-			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-			if (!auth.ok || !auth.apiKey) {
-				const errorMsg = auth.ok ? "No API key" : auth.error;
-				return {
-					content: [{ type: "text", text: `${errorMsg} for advisor model ${config.provider}/${config.model}. Continue without advice.` }],
-					details: { error: "no_api_key", callNumber: usesThisRun } as AdvisorDetails,
-				};
-			}
-
 			const stageInfo: AdvisorStageInfo = params.stage
 				? { stage: params.stage, reason: "Executor explicitly signaled this stage." }
 				: detectStage(runToolEvents, usesThisRun + 1);
@@ -314,51 +325,36 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 				};
 			}
 
-			// Only count uses once all preconditions passed and a real model call is about to happen.
+			// Only count uses once all preconditions passed and a real CLI call is about to happen.
 			usesThisRun++;
 
 			const executorSystemPrompt = ctx.getSystemPrompt();
 			const advisorPrompt = buildAdvisorPrompt(executorSystemPrompt, buildActiveToolsSummary(pi));
 
+			const cliString = getCliString(config);
+			const useJsonl = CLI_COMMANDS[config.cliCommand]?.jsonl ?? false;
+			const fullPromptText = buildFullPromptText(advisorPrompt, advisorMessages);
+
+			const startTime = Date.now();
 			try {
-				const response = await completeSimple(
-					model,
-					{
-						systemPrompt: advisorPrompt,
-						// Safe cast: assistant entries are spread from real AssistantMessages
-						// (text-only content), synthetic entries are well-formed UserMessages.
-						messages: advisorMessages as Message[],
-					},
-					{
-						apiKey: auth.apiKey,
-						headers: auth.headers,
-						maxTokens: config.maxTokens,
-						signal,
-						reasoning: config.reasoning,
-						// Session-affine cache routing: repeated consultations replay
-						// mostly the same prefix, so let the provider cache it.
-						sessionId: ctx.sessionManager.getSessionId(),
-					},
-				);
+				const rawOutput = execSync(cliString, {
+					input: fullPromptText,
+					encoding: "utf-8",
+					timeout: config.timeoutMs,
+					maxBuffer: 10 * 1024 * 1024,
+				});
+				const elapsed = Date.now() - startTime;
 
-				const textBlocks = response.content.filter((b): b is TextContent => b.type === "text");
-				const thinkingBlocks = response.content.filter((b): b is ThinkingContent => b.type === "thinking");
-				const adviceText = textBlocks.map((b) => b.text).join("\n").trim();
-				const thinkingText = thinkingBlocks.map((b) => b.thinking).join("\n").trim();
-
-				// If no text but thinking exists, use thinking as fallback
-				const finalText = adviceText || (thinkingText ? `(thinking)\n${thinkingText}` : "");
+				const adviceText = useJsonl ? parseJsonlOutput(rawOutput) : rawOutput.trim();
 
 				const usage: AdvisorUsage = {
-					inputTokens: response.usage?.input ?? 0,
-					outputTokens: response.usage?.output ?? 0,
-					model: config.model,
+					elapsedMs: elapsed,
+					cliCommand: config.cliCommand,
 				};
 
-				// Detect silent failures: empty content with no error thrown
-				if (!finalText && !response.errorMessage) {
+				if (!adviceText) {
 					return {
-						content: [{ type: "text", text: `(Advisor returned empty response — model: ${config.provider}/${config.model}, stop: ${response.stopReason}). Check that the model supports this API format.` }],
+						content: [{ type: "text", text: `(Advisor returned empty response — CLI: ${cliString}). Check that the CLI is properly configured.` }],
 						details: { usage, callNumber: usesThisRun, stage: stageInfo.stage, error: "empty_response" } as AdvisorDetails,
 					};
 				}
@@ -366,13 +362,14 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 				pi.appendEntry("advisor-usage", usage);
 
 				return {
-					content: [{ type: "text", text: finalText || response.errorMessage || "(Advisor returned empty response)" }],
-					details: { usage, callNumber: usesThisRun, stage: stageInfo.stage, error: response.errorMessage ? "model_error" : undefined } as AdvisorDetails,
+					content: [{ type: "text", text: adviceText }],
+					details: { usage, callNumber: usesThisRun, stage: stageInfo.stage } as AdvisorDetails,
 				};
 			} catch (err) {
+				const elapsed = Date.now() - startTime;
 				const msg = err instanceof Error ? err.message : String(err);
 				return {
-					content: [{ type: "text", text: `Advisor call failed: ${msg}. Continue without advice.` }],
+					content: [{ type: "text", text: `Advisor call failed after ${elapsed}ms: ${msg}. Continue without advice.` }],
 					details: { error: "execution_failed", message: msg, callNumber: usesThisRun, stage: stageInfo.stage } as AdvisorDetails,
 				};
 			}
@@ -387,7 +384,7 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "(no advice)";
 
 			if (options.isPartial) {
-				return new Text(theme.fg("muted", "Advisor…"), 0, 0);
+				return new Text(theme.fg("muted", `Advisor (${config.cliCommand})…`), 0, 0);
 			}
 
 			if (details?.error) {
@@ -395,7 +392,7 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			}
 
 			const container = new Container();
-			let header = theme.fg("toolTitle", theme.bold("Advisor"));
+			let header = theme.fg("toolTitle", theme.bold(`Advisor (${config.cliCommand})`));
 			if (details?.stage) header += " " + theme.fg("muted", stageLabel(details.stage));
 			if (details?.callNumber) header += theme.fg("dim", ` #${details.callNumber}/${config.maxUsesPerRun}`);
 			container.addChild(new Text(header, 0, 0));
@@ -414,9 +411,13 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 
 			if (details?.usage) {
 				container.addChild(new Spacer(1));
+				const elapsed = details.usage.elapsedMs;
+				const elapsedStr = elapsed >= 1000
+					? `${(elapsed / 1000).toFixed(1)}s`
+					: `${elapsed}ms`;
 				container.addChild(
 					new Text(
-						theme.fg("dim", `↑${formatTokens(details.usage.inputTokens)} ↓${formatTokens(details.usage.outputTokens)} ${details.usage.model}`),
+						theme.fg("dim", `${details.usage.cliCommand} · ${elapsedStr}`),
 						0,
 						0,
 					),
@@ -438,8 +439,14 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			}
 
 			const parts = trimmed.split(/\s+/);
+			if (parts[0] === "on" && parts.length <= 2) {
+				const lastPart = parts[parts.length - 1] ?? "";
+				const matches = VALID_CLI_COMMANDS.filter((c) => c.startsWith(lastPart));
+				return matches.length > 0 ? matches.map((c) => ({ value: `on ${c}`, label: c })) : null;
+			}
+
 			if (parts[0] === "config" && parts.length <= 2) {
-				const keys = ["provider=", "model=", "maxUsesPerRun=", "maxTokens=", "reasoning=", "maxContextMessages="];
+				const keys = ["cliCommand=", "cliArgs=", "maxUsesPerRun=", "timeoutMs=", "maxContextMessages="];
 				const lastPart = parts[parts.length - 1] ?? "";
 				const matches = keys.filter((k) => k.startsWith(lastPart));
 				return matches.length > 0 ? matches.map((k) => ({ value: `config ${k}`, label: k })) : null;
@@ -454,31 +461,21 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 
 			switch (subcommand) {
 				case "on": {
-					let provider = config.provider;
-					let modelId = config.model;
+					let cli = config.cliCommand;
 					if (rest) {
-						// Split on the first slash only: model IDs may contain slashes (e.g. OpenRouter).
-						const slash = rest.indexOf("/");
-						if (slash <= 0 || slash === rest.length - 1) {
-							ctx.ui.notify("Invalid format. Use: /advisor on provider/model (e.g., anthropic/claude-fable-5)", "warning");
+						const trimmed = rest.trim();
+						if (!VALID_CLI_COMMANDS.includes(trimmed) && !trimmed.includes("/")) {
+							ctx.ui.notify(`Unknown CLI "${trimmed}". Valid options: ${VALID_CLI_COMMANDS.join(", ")}. Or use "cliCommand/path" for custom executables.`, "warning");
 							return;
 						}
-						provider = rest.slice(0, slash);
-						modelId = rest.slice(slash + 1);
+						cli = trimmed;
 					}
 
-					const model = ctx.modelRegistry.find(provider, modelId);
-					if (!model) {
-						ctx.ui.notify(`Model ${provider}/${modelId} not found`, "error");
-						return;
-					}
-
-					config.provider = provider;
-					config.model = modelId;
+					config.cliCommand = cli;
 					config.enabled = true;
 					saveConfig(config);
 					updateToolRegistration();
-					ctx.ui.notify(`Advisor enabled: ${config.provider}/${config.model}`, "info");
+					ctx.ui.notify(`Advisor enabled: ${config.cliCommand}`, "info");
 					break;
 				}
 
@@ -493,25 +490,25 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 				case "config": {
 					if (!rest) {
 						const status = config.enabled ? ctx.ui.theme.fg("success", "enabled") : ctx.ui.theme.fg("dim", "disabled");
+						const resolvedCmd = getCliString(config);
+						const cliDisplay = `→ ${resolvedCmd}`;
 						const lines = [
 							"Advisor Configuration",
 							"",
-							`  Status:       ${status}`,
-							`  Provider:     ${config.provider}`,
-							`  Model:        ${config.model}`,
-							`  Max uses/run: ${config.maxUsesPerRun}`,
-							`  Max tokens:   ${config.maxTokens}`,
-							`  Reasoning:    ${config.reasoning}`,
-							`  Context msgs: ${config.maxContextMessages}`,
+							`  Status:        ${status}`,
+							`  CLI command:   ${cliDisplay}`,
+							`  Timeout:       ${config.timeoutMs}ms`,
+							`  Max uses/run:  ${config.maxUsesPerRun}`,
+							`  Context msgs:  ${config.maxContextMessages}`,
 							"",
 							"Usage:",
-							"  /advisor on [provider/model]  Enable advisor",
-							"  /advisor off                  Disable advisor",
-							"  /advisor config key=value     Set config value",
-							"  /advisor ask                  Trigger consultation",
+							"  /advisor on [cli]           Enable advisor (codex|claude|opencode)",
+							"  /advisor off                Disable advisor",
+							"  /advisor config key=value   Set config value",
+							"  /advisor ask                Trigger consultation",
 							"",
-							"Config keys: provider, model, maxUsesPerRun, maxTokens, reasoning, maxContextMessages",
-							`Reasoning levels: ${VALID_REASONING_LEVELS.join(", ")}`,
+							`Config keys: cliCommand, cliArgs, timeoutMs, maxUsesPerRun, maxContextMessages`,
+							`Valid CLIs: ${VALID_CLI_COMMANDS.join(", ")}`,
 						];
 						ctx.ui.notify(lines.join("\n"), "info");
 						return;
@@ -525,12 +522,27 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 
 					const [, key, value] = match;
 					switch (key) {
-						case "provider":
-							config.provider = value;
+						case "cliCommand": {
+							if (!VALID_CLI_COMMANDS.includes(value) && !value.includes("/")) {
+								ctx.ui.notify(`cliCommand must be one of: ${VALID_CLI_COMMANDS.join(", ")}", or a custom path`, "warning");
+								return;
+							}
+							config.cliCommand = value;
 							break;
-						case "model":
-							config.model = value;
+						}
+						case "cliArgs": {
+							config.cliArgs = value.split(/\s+/).filter(Boolean);
 							break;
+						}
+						case "timeoutMs": {
+							const num = Number.parseInt(value, 10);
+							if (Number.isNaN(num) || num < 5000) {
+								ctx.ui.notify("timeoutMs must be at least 5000", "warning");
+								return;
+							}
+							config.timeoutMs = num;
+							break;
+						}
 						case "maxUsesPerRun": {
 							const num = Number.parseInt(value, 10);
 							if (Number.isNaN(num) || num < 1) {
@@ -538,23 +550,6 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 								return;
 							}
 							config.maxUsesPerRun = num;
-							break;
-						}
-						case "maxTokens": {
-							const num = Number.parseInt(value, 10);
-							if (Number.isNaN(num) || num < 100) {
-								ctx.ui.notify("maxTokens must be at least 100", "warning");
-								return;
-							}
-							config.maxTokens = num;
-							break;
-						}
-						case "reasoning": {
-							if (!VALID_REASONING_LEVELS.includes(value as ThinkingLevel)) {
-								ctx.ui.notify("reasoning must be one of: minimal, low, medium, high, xhigh", "warning");
-								return;
-							}
-							config.reasoning = value as ThinkingLevel;
 							break;
 						}
 						case "maxContextMessages": {
@@ -567,7 +562,7 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 							break;
 						}
 						default:
-							ctx.ui.notify("Unknown config key. Valid keys: provider, model, maxUsesPerRun, maxTokens, reasoning, maxContextMessages", "warning");
+							ctx.ui.notify("Unknown config key. Valid keys: cliCommand, cliArgs, timeoutMs, maxUsesPerRun, maxContextMessages", "warning");
 							return;
 					}
 
@@ -594,14 +589,14 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 					const status = config.enabled ? ctx.ui.theme.fg("success", "enabled") : ctx.ui.theme.fg("dim", "disabled");
 					const lines = [
 						`Advisor: ${status}`,
-						`Model:     ${config.provider}/${config.model}`,
-						`Reasoning: ${config.reasoning}`,
+						`CLI:     ${config.cliCommand}`,
+						`Timeout: ${config.timeoutMs}ms`,
 						"",
 						"Commands:",
-						"  /advisor on [provider/model]  Enable advisor",
-						"  /advisor off                  Disable advisor",
-						"  /advisor config               Show full configuration",
-						"  /advisor ask                  Trigger consultation",
+						"  /advisor on [cli]           Enable advisor (codex|claude|opencode)",
+						"  /advisor off                Disable advisor",
+						"  /advisor config             Show full configuration",
+						"  /advisor ask                Trigger consultation",
 					];
 					ctx.ui.notify(lines.join("\n"), "info");
 				}

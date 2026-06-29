@@ -1,52 +1,46 @@
-# pi-advisor
+# pi-advisor-other-agent
 
-> A [Pi](https://github.com/RimuruW/pi-advisor) extension that adds a strategic advisor tool for complex coding agent tasks.
+> A fork of [pi-advisor](https://github.com/RimuruW/pi-advisor) that replaces pi's built-in LLM provider with an **external agent CLI** (Codex CLI, Claude CLI, OpenCode, etc.) for advisor consultation.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![npm package](https://img.shields.io/npm/v/pi-advisor)](https://www.npmjs.com/package/pi-advisor)
 
 ## Overview
 
-`pi-advisor` adds an `advisor` tool to the Pi coding agent, modeled after [Anthropic's advisor tool pattern](https://claude.com/blog/the-advisor-strategy): the executor model keeps doing the work and only consults a stronger "advisor" model when it needs strategic guidance — not for syntax-level questions or routine implementation steps.
+`pi-advisor-other-agent` is a [Pi](https://github.com/RimuruW/pi-advisor) extension that adds an `advisor` tool to the Pi coding agent. Instead of calling pi's built-in provider system, it shells out to an external agent CLI (e.g., `codex exec`, `claude -p`, `opencode exec`) for strategic guidance.
 
-The advisor sees a curated transcript, understands the current task stage, and returns a verdict plus numbered action items.
+The advisor sees a curated transcript, understands the current task stage, and returns a verdict plus numbered action items — all via an external agent without relying on pi's LLM provider registry.
 
 ## Features
 
 - **Stage-aware guidance** — automatically detects whether the executor is exploring, stuck, or ready for final verification, and tailors the advisor prompt accordingly
-- **Curated context** — sends only relevant conversation history, bounded system prompt, and recent tool activity to keep token usage efficient
-- **Configurable model & effort** — choose any provider/model and tune reasoning effort (`minimal`–`xhigh`), token budget, and context window
+- **Curated context** — sends only relevant conversation history, bounded system prompt, and recent tool activity
+- **Multiple CLI backends** — swap between Codex CLI, Claude CLI, OpenCode, or any custom CLI via configuration
 - **Slash commands** — `/advisor on`, `/advisor off`, `/advisor config`, `/advisor ask` with tab completion
-- **Compact TUI rendering** — advisor output renders inline with token usage, stage label, and expand-to-read hint
+- **Compact TUI rendering** — advisor output renders inline with CLI name and duration, no token display
 
 ## Install
 
-### From npm
+### From local path
 
 ```bash
-pi install npm:pi-advisor
+pi install /path/to/pi-advisor-other-agent
 ```
 
-### From git
-
-```bash
-pi install git:github.com/RimuruW/pi-advisor
-```
-
-This is a pi package — install via npm, git, or local path.
+This is a pi package — install via local path, npm, or git.
 
 ## Usage
 
-Enable the advisor with the default model:
+Enable the advisor with the default CLI (codex):
 
 ```
 /advisor on
 ```
 
-Enable with a specific model:
+Enable with a specific CLI backend:
 
 ```
-/advisor on anthropic/claude-fable-5
+/advisor on claude
+/advisor on opencode
 ```
 
 ### Commands
@@ -54,7 +48,7 @@ Enable with a specific model:
 | Command | Description |
 |---|---|
 | `/advisor` | Show current status |
-| `/advisor on [provider/model]` | Enable advisor (optionally set model) |
+| `/advisor on [cli]` | Enable advisor (optionally set CLI backend) |
 | `/advisor off` | Disable advisor |
 | `/advisor config` | Show full configuration |
 | `/advisor config key=value` | Set a config value |
@@ -63,18 +57,17 @@ Enable with a specific model:
 ### Configuration
 
 ```
+/advisor config cliCommand=codex
+/advisor config timeoutMs=300000
 /advisor config maxContextMessages=24
-/advisor config reasoning=xhigh
-/advisor config maxTokens=16384
 ```
 
 | Key | Default | Description |
 |---|---|---|
-| `provider` | `anthropic` | Model provider |
-| `model` | `claude-fable-5` | Model identifier |
+| `cliCommand` | `codex` | CLI backend (`codex`, `claude`, `opencode`, or custom path) |
+| `cliArgs` | `["exec","--sandbox","read-only","-"]` | Arguments passed to the CLI when using a custom command |
+| `timeoutMs` | `300000` | Max execution time per advisor call (5 min) |
 | `maxUsesPerRun` | `3` | Max advisor calls per agent run |
-| `maxTokens` | `16384` | Max output tokens per advisor call (thinking tokens count against this on adaptive-thinking models) |
-| `reasoning` | `high` | Reasoning effort level (`minimal`, `low`, `medium`, `high`, `xhigh`) |
 | `maxContextMessages` | `18` | Max transcript messages sent to advisor |
 
 Configuration persists to `~/.pi/agent/advisor.json`.
@@ -92,7 +85,7 @@ Configuration persists to `~/.pi/agent/advisor.json`.
                   │ advisor(params)
                   ▼
 ┌─────────────────────────────────────────┐
-│           Advisor Extension              │
+│       Advisor Extension (this fork)      │
 │                                          │
 │  1. Detect current stage                 │
 │     (initial / recovery / final-check)   │
@@ -101,14 +94,14 @@ Configuration persists to `~/.pi/agent/advisor.json`.
 │     - Active tools summary               │
 │     - Recent tool activity               │
 │     - Transcript (first + last N msgs)   │
-│  3. Call advisor model via pi-ai         │
+│  3. Call external CLI via execSync()     │
 │  4. Return verdict + action items        │
 └─────────────────────────────────────────┘
                   │
                   ▼
 ┌─────────────────────────────────────────┐
-│           Advisor Model (LLM)            │
-│  Stronger model, returns:                │
+│      External Agent CLI (Codex/Claude)   │
+│  Returns:                                │
 │  - Verdict: "On track" /                 │
 │             "Course-correct" /           │
 │             "Not done yet"               │
@@ -159,6 +152,17 @@ npm test
 # Smoke-load as an extension
 pi -e ./index.ts
 ```
+
+## How It Differs From Original pi-advisor
+
+| Feature | Original pi-advisor | This fork |
+|---|---|---|
+| Model backend | pi's built-in LLM provider (`completeSimple`) | External CLI (`execSync`) |
+| Config provider | `provider/model` (e.g., `anthropic/claude-fable-5`) | `cliCommand` (e.g., `codex`, `claude`) |
+| Token tracking | Input/output token counts | Execution duration |
+| Authentication | pi's API key/header registry | CLI's own auth |
+| Reasoning level | Configurable (`minimal`-`xhigh`) | N/A (CLI manages its own) |
+| Fallback | N/A | Error handling + user-visible failure messages |
 
 ## License
 

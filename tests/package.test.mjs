@@ -25,7 +25,7 @@ test('package manifest declares a pi package entrypoint', () => {
   assert.ok(existsSync(packageJsonPath), 'package.json should exist at repository root');
 
   const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
-  assert.equal(pkg.name, 'pi-advisor');
+  assert.equal(pkg.name, 'pi-advisor-other-agent');
   assert.equal(pkg.type, 'module');
   assert.ok(Array.isArray(pkg.keywords) && pkg.keywords.includes('pi-package'), 'keywords should include pi-package');
   assert.deepEqual(pkg.pi?.extensions, ['./index.ts']);
@@ -34,13 +34,14 @@ test('package manifest declares a pi package entrypoint', () => {
   assert.equal(pkg.files?.includes('advisor-messages.ts'), false, 'package files should not include advisor-messages.ts at root');
 
   assert.equal(pkg.repository?.type, 'git');
-  assert.match(pkg.repository?.url ?? '', /github\.com[:/]RimuruW\/pi-advisor(\.git)?$/i);
-  assert.equal(pkg.homepage, 'https://github.com/RimuruW/pi-advisor');
-  assert.equal(pkg.bugs?.url, 'https://github.com/RimuruW/pi-advisor/issues');
+  assert.match(pkg.repository?.url ?? '', /github\.com[:/]your-org\/pi-advisor-other-agent(\.git)?$/i);
+  assert.equal(pkg.homepage, 'https://github.com/your-org/pi-advisor-other-agent');
+  assert.equal(pkg.bugs?.url, 'https://github.com/your-org/pi-advisor-other-agent/issues');
 
-  for (const dep of ['@earendil-works/pi-ai', '@earendil-works/pi-coding-agent', '@earendil-works/pi-tui', 'typebox']) {
+  for (const dep of ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui', 'typebox']) {
     assert.equal(pkg.peerDependencies?.[dep], '*', `peerDependencies should include ${dep}`);
   }
+  assert.equal(pkg.peerDependencies?.['@earendil-works/pi-ai'], undefined, 'pi-ai should NOT be a peer dependency (replaced by execSync)');
 });
 
 test('package keeps a single extension entry file at the root', () => {
@@ -55,10 +56,9 @@ test('README documents install and usage', () => {
   assert.ok(existsSync(readmePath), 'README.md should exist');
 
   const readme = readFileSync(readmePath, 'utf8');
-  assert.match(readme, /pi install npm:pi-advisor/i);
-  assert.match(readme, /pi install git:github\.com\/RimuruW\/pi-advisor/i);
+  assert.match(readme, /pi install/i);
   assert.match(readme, /\/advisor on/i);
-  assert.match(readme, /pi package/i);
+  assert.match(readme, /external agent/i);
 });
 
 

@@ -1,21 +1,23 @@
 {
-  "name": "pi-advisor",
+  "name": "pi-advisor-other-agent",
   "version": "0.3.0",
-  "description": "Pi extension package that adds a Claude-style advisor tool for strategic guidance during complex agent tasks.",
+  "description": "Pi extension that replaces pi's built-in LLM provider with an external agent CLI (Codex CLI, Claude CLI, OpenCode, etc.) for advisor consultation.",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/RimuruW/pi-advisor.git"
+    "url": "git+https://github.com/your-org/pi-advisor-other-agent.git"
   },
-  "homepage": "https://github.com/RimuruW/pi-advisor",
+  "homepage": "https://github.com/your-org/pi-advisor-other-agent",
   "bugs": {
-    "url": "https://github.com/RimuruW/pi-advisor/issues"
+    "url": "https://github.com/your-org/pi-advisor-other-agent/issues"
   },
   "keywords": [
     "pi-package",
     "pi-extension",
     "advisor",
-    "coding-agent"
+    "other-agent",
+    "codex-cli",
+    "external-cli"
   ],
   "license": "MIT",
   "files": [
@@ -35,13 +37,11 @@
     ]
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^0.79.1",
     "@earendil-works/pi-coding-agent": "^0.79.1",
     "@earendil-works/pi-tui": "^0.79.1",
     "@types/node": "^25.9.3",
