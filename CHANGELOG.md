@@ -1,4 +1,4 @@
-## [0.3.0-other-agent] - 2026-06-29
+## [0.3.0] - 2026-06-29
 
 :
 - Fork of pi-advisor that replaces pi's built-in LLM provider with an external agent CLI.

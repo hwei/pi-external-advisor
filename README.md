@@ -1,169 +1,103 @@
-# pi-advisor-other-agent
+# pi-external-advisor
 
-> A fork of [pi-advisor](https://github.com/RimuruW/pi-advisor) that replaces pi's built-in LLM provider with an **external agent CLI** (Codex CLI, Claude CLI, OpenCode, etc.) for advisor consultation.
+**Pi extension** that replaces pi's built-in LLM provider call with an **external agent CLI** (Codex CLI, Claude CLI, OpenCode, etc.) for strategic advisor consultation.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+---
 
-## Overview
+## What is this?
 
-`pi-advisor-other-agent` is a [Pi](https://github.com/RimuruW/pi-advisor) extension that adds an `advisor` tool to the Pi coding agent. Instead of calling pi's built-in provider system, it shells out to an external agent CLI (e.g., `codex exec`, `claude -p`, `opencode exec`) for strategic guidance.
+[pi-advisor](https://github.com/RimuruW/pi-advisor) is a pi extension that registers an `advisor` tool — when the executor model calls it, the advisor receives a curated transcript and returns strategic guidance (verdict + action items).
 
-The advisor sees a curated transcript, understands the current task stage, and returns a verdict plus numbered action items — all via an external agent without relying on pi's LLM provider registry.
+The original pi-advisor calls `completeSimple()` through pi's built-in LLM provider system. **This fork replaces that call with `execSync()` to an external agent CLI**, so you can use tools like Codex CLI, Claude CLI, or OpenCode as the advisor backend instead.
 
-## Features
+### Key differences from pi-advisor
 
-- **Stage-aware guidance** — automatically detects whether the executor is exploring, stuck, or ready for final verification, and tailors the advisor prompt accordingly
-- **Curated context** — sends only relevant conversation history, bounded system prompt, and recent tool activity
-- **Multiple CLI backends** — swap between Codex CLI, Claude CLI, OpenCode, or any custom CLI via configuration
-- **Slash commands** — `/advisor on`, `/advisor off`, `/advisor config`, `/advisor ask` with tab completion
-- **Compact TUI rendering** — advisor output renders inline with CLI name and duration, no token display
+| Aspect | pi-advisor | pi-external-advisor |
+|--------|-----------|-------------------|
+| LLM backend | pi's provider system (`completeSimple()`) | External CLI (`execSync()`) |
+| Configuration | `provider`, `model`, `maxTokens`, `reasoning` | `cliCommand`, `cliArgs`, `timeoutMs` |
+| Command syntax | `/advisor on anthropic/claude-fable-5` | `/advisor on codex` (or `claude` / `opencode`) |
+| TUI display | Token counts (↑↓) | CLI name + elapsed duration |
+| Dependencies | `@earendil-works/pi-ai` | No pi-ai dependency; requires external CLI installed |
 
-## Install
+---
 
-### From local path
+## Prerequisites
+
+You need at least one of these CLIs installed and configured on your system:
+
+- **[Codex CLI](https://developers.openai.com/codex)** — `codex exec`
+- **[Claude CLI](https://docs.anthropic.com/en/docs/claude-command-line)** — `claude -p`
+- **[OpenCode](https://github.com/opencode-ai/opencode)** — `opencode exec`
+
+---
+
+## Installation
 
 ```bash
-pi install /path/to/pi-advisor-other-agent
+npm install pi-external-advisor
 ```
 
-This is a pi package — install via local path, npm, or git.
+Or load it directly in pi:
 
-## Usage
-
-Enable the advisor with the default CLI (codex):
-
-```
-/advisor on
+```bash
+pi -e node_modules/pi-external-advisor/index.ts
 ```
 
-Enable with a specific CLI backend:
+---
 
-```
+## Quick start
+
+```bash
+# Enable advisor with Codex CLI
+/advisor on codex
+
+# Or with Claude CLI
 /advisor on claude
-/advisor on opencode
+
+# Then call the advisor tool from the executor
+# (the executor will call advisor() automatically based on guidelines)
 ```
 
-### Commands
+---
+
+## Commands
 
 | Command | Description |
-|---|---|
-| `/advisor` | Show current status |
-| `/advisor on [cli]` | Enable advisor (optionally set CLI backend) |
+|---------|-------------|
+| `/advisor on [cli]` | Enable advisor with specified CLI (`codex`, `claude`, `opencode`, or custom path) |
 | `/advisor off` | Disable advisor |
 | `/advisor config` | Show full configuration |
 | `/advisor config key=value` | Set a config value |
-| `/advisor ask` | Manually trigger advisor consultation |
+| `/advisor ask` | Trigger a consultation manually |
 
-### Configuration
-
-```
-/advisor config cliCommand=codex
-/advisor config timeoutMs=300000
-/advisor config maxContextMessages=24
-```
+### Configuration keys
 
 | Key | Default | Description |
-|---|---|---|
-| `cliCommand` | `codex` | CLI backend (`codex`, `claude`, `opencode`, or custom path) |
-| `cliArgs` | `["exec","--sandbox","read-only","-"]` | Arguments passed to the CLI when using a custom command |
-| `timeoutMs` | `300000` | Max execution time per advisor call (5 min) |
-| `maxUsesPerRun` | `3` | Max advisor calls per agent run |
+|-----|---------|-------------|
+| `cliCommand` | `codex` | CLI executable name or path |
+| `cliArgs` | `["exec","--sandbox","read-only","--skip-git-repo-check","-"]` | Arguments passed to the CLI |
+| `timeoutMs` | `300000` | Max execution time (5 min) |
+| `maxUsesPerRun` | `3` | Max advisor calls per run |
 | `maxContextMessages` | `18` | Max transcript messages sent to advisor |
 
-Configuration persists to `~/.pi/agent/advisor.json`.
+---
 
-## Architecture
+## How it works
 
-```
-┌─────────────────────────────────────────┐
-│              Executor (LLM)              │
-│  ┌───────────────────────────────────┐   │
-│  │  Decides when to call advisor      │   │
-│  │  Reads advisor output & acts       │   │
-│  └──────────────┬────────────────────┘   │
-└─────────────────┼───────────────────────┘
-                  │ advisor(params)
-                  ▼
-┌─────────────────────────────────────────┐
-│       Advisor Extension (this fork)      │
-│                                          │
-│  1. Detect current stage                 │
-│     (initial / recovery / final-check)   │
-│  2. Build curated context:               │
-│     - Bounded system prompt              │
-│     - Active tools summary               │
-│     - Recent tool activity               │
-│     - Transcript (first + last N msgs)   │
-│  3. Call external CLI via execSync()     │
-│  4. Return verdict + action items        │
-└─────────────────────────────────────────┘
-                  │
-                  ▼
-┌─────────────────────────────────────────┐
-│      External Agent CLI (Codex/Claude)   │
-│  Returns:                                │
-│  - Verdict: "On track" /                 │
-│             "Course-correct" /           │
-│             "Not done yet"               │
-│  - Numbered action items (≤ 5)          │
-│  - References to files, commands,        │
-│    or error signals from transcript      │
-└─────────────────────────────────────────┘
-```
+1. The executor calls `advisor({ stage })` with an optional stage hint
+2. pi-external-advisor curates the conversation transcript (stage detection, tool activity summary, executor signals)
+3. The curated context is piped via stdin to the external CLI
+4. The CLI's response (JSONL or plain text) is parsed and returned as advice
+5. The executor receives a verdict (`On track` / `Course-correct` / `Not done yet`) + action items
 
-### Stage Detection
-
-The extension infers the executor's current stage from recent tool activity:
-
-| Stage | Trigger |
-|---|---|
-| **initial** | Exploratory reads/commands, no file mutations yet |
-| **recovery** | Recent failure, or off-track implementation |
-| **final-check** | Changes exist and verification output is in transcript |
-
-## Project Structure
-
-```
-.
-├── index.ts              # Extension entrypoint (tool + command registration)
-├── src/
-│   ├── advisor-messages.ts   # Transcript curation for advisor context
-│   └── advisor-signals.ts    # Pure stage/signal detection logic
-├── tests/
-│   ├── advisor-signals.test.mjs  # Signal logic unit tests
-│   └── package.test.mjs          # Package manifest & smoke tests
-├── package.json
-├── package-lock.json
-├── tsconfig.json
-├── CHANGELOG.md
-├── README.md
-└── LICENSE
-```
-
-## Development
-
-```bash
-# Run typecheck + tests
-npm run check
-
-# Run tests only
-npm test
-
-# Smoke-load as an extension
-pi -e ./index.ts
-```
-
-## How It Differs From Original pi-advisor
-
-| Feature | Original pi-advisor | This fork |
-|---|---|---|
-| Model backend | pi's built-in LLM provider (`completeSimple`) | External CLI (`execSync`) |
-| Config provider | `provider/model` (e.g., `anthropic/claude-fable-5`) | `cliCommand` (e.g., `codex`, `claude`) |
-| Token tracking | Input/output token counts | Execution duration |
-| Authentication | pi's API key/header registry | CLI's own auth |
-| Reasoning level | Configurable (`minimal`-`xhigh`) | N/A (CLI manages its own) |
-| Fallback | N/A | Error handling + user-visible failure messages |
+---
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT License. Forked from [RimuruW/pi-advisor](https://github.com/RimuruW/pi-advisor).
+
+Copyright (c) 2026 RimuruW  
+Copyright (c) 2026 willhuang
+
+See [LICENSE](./LICENSE) for the full text.

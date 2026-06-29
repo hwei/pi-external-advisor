@@ -1,21 +1,21 @@
 {
-  "name": "pi-advisor-other-agent",
+  "name": "pi-external-advisor",
   "version": "0.3.0",
   "description": "Pi extension that replaces pi's built-in LLM provider with an external agent CLI (Codex CLI, Claude CLI, OpenCode, etc.) for advisor consultation.",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/your-org/pi-advisor-other-agent.git"
+    "url": "git+https://github.com/willhuang/pi-external-advisor.git"
   },
-  "homepage": "https://github.com/your-org/pi-advisor-other-agent",
+  "homepage": "https://github.com/willhuang/pi-external-advisor",
   "bugs": {
-    "url": "https://github.com/your-org/pi-advisor-other-agent/issues"
+    "url": "https://github.com/willhuang/pi-external-advisor/issues"
   },
   "keywords": [
     "pi-package",
     "pi-extension",
     "advisor",
-    "other-agent",
+    "external-advisor",
     "codex-cli",
     "external-cli"
   ],
