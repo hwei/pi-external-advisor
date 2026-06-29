@@ -5,11 +5,11 @@
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/willhuang/pi-external-advisor.git"
+    "url": "git+https://github.com/hwei/pi-external-advisor.git"
   },
-  "homepage": "https://github.com/willhuang/pi-external-advisor",
+  "homepage": "https://github.com/hwei/pi-external-advisor",
   "bugs": {
-    "url": "https://github.com/willhuang/pi-external-advisor/issues"
+    "url": "https://github.com/hwei/pi-external-advisor/issues"
   },
   "keywords": [
     "pi-package",

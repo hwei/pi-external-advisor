@@ -98,6 +98,6 @@ pi -e node_modules/pi-external-advisor/index.ts
 MIT License. Forked from [RimuruW/pi-advisor](https://github.com/RimuruW/pi-advisor).
 
 Copyright (c) 2026 RimuruW  
-Copyright (c) 2026 willhuang
+Copyright (c) 2026 hwei
 
 See [LICENSE](./LICENSE) for the full text.
