@@ -1,3 +1,21 @@
+## [0.4.0] - 2026-06-30
+
+### Added
+- `model` config option — override the CLI's default model via `--model <name>`.
+- `reasoningEffort` config option — control reasoning/thinking effort (`low`/`medium`/`high`).
+  Mapped per-CLI: codex uses `-c model_reasoning_effort=`, opencode uses `--variant`.
+- Cancellation support: AbortSignal from the tool execute method now kills the child process.
+
+### Changed
+- Replaced `execSync()` with async `spawn()` so the pi TUI stays responsive during advisor calls.
+
+### Fixed
+- Pi TUI freeze during advisor consultation (was blocking the event loop for up to 5 minutes).
+- README duplicate table header in the key-differences comparison.
+- Package manifest test assertions to match `pi-external-advisor` naming.
+- README install instruction regex in package tests.
+
+:
 ## [0.3.0] - 2026-06-29
 
 :
