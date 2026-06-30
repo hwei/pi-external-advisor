@@ -39,6 +39,8 @@ interface AdvisorConfig {
 	enabled: boolean;
 	cliCommand: string;       // "codex" | "claude" | "opencode" | custom path
 	cliArgs: string[];        // ["exec", "--sandbox", "read-only", "-"]
+	model?: string;           // optional model override (e.g. "gpt-5.5" for codex, "anthropic/claude-sonnet-4" for opencode)
+	reasoningEffort?: string; // optional reasoning effort: "low" | "medium" | "high"
 	timeoutMs: number;
 	maxUsesPerRun: number;
 	maxContextMessages: number;
@@ -59,16 +61,35 @@ interface AdvisorDetails {
 
 const VALID_CLI_COMMANDS = ["codex", "claude", "opencode"];
 
+const VALID_REASONING_EFFORTS = ["low", "medium", "high"];
+
 const CLI_COMMANDS: Record<string, { cmd: string; jsonl: boolean }> = {
 	codex:   { cmd: "codex exec --sandbox read-only -",       jsonl: true },
 	claude:  { cmd: "claude -p",                               jsonl: false },
 	opencode:{ cmd: "opencode exec --sandbox read-only -",     jsonl: true },
 };
 
+/** Map (cliCommand, reasoningEffort) → CLI-specific flag + value. */
+function reasoningFlag(cli: string, effort: string): string[] {
+	switch (cli) {
+		case "codex":
+			return ["-c", `model_reasoning_effort=${effort}`];
+		case "claude":
+			// claude -p doesn't support reasoning effort directly; skip
+			return [];
+		case "opencode":
+			return ["--variant", effort];
+		default:
+			return ["-c", `model_reasoning_effort=${effort}`];
+	}
+}
+
 const DEFAULT_CONFIG: AdvisorConfig = {
 	enabled: false,
 	cliCommand: "codex",
 	cliArgs: ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"],
+	model: undefined,
+	reasoningEffort: undefined,
 	timeoutMs: 300_000,
 	maxUsesPerRun: 3,
 	maxContextMessages: 18,
@@ -112,6 +133,8 @@ function loadConfig(): AdvisorConfig {
 			enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled,
 			cliCommand: typeof raw.cliCommand === "string" ? raw.cliCommand : DEFAULT_CONFIG.cliCommand,
 			cliArgs: Array.isArray(raw.cliArgs) ? raw.cliArgs : DEFAULT_CONFIG.cliArgs,
+			model: typeof raw.model === "string" && raw.model.length > 0 ? raw.model : DEFAULT_CONFIG.model,
+			reasoningEffort: VALID_REASONING_EFFORTS.includes(raw.reasoningEffort) ? raw.reasoningEffort : DEFAULT_CONFIG.reasoningEffort,
 			timeoutMs: typeof raw.timeoutMs === "number" ? raw.timeoutMs : DEFAULT_CONFIG.timeoutMs,
 			maxUsesPerRun: typeof raw.maxUsesPerRun === "number" ? raw.maxUsesPerRun : DEFAULT_CONFIG.maxUsesPerRun,
 			maxContextMessages: typeof raw.maxContextMessages === "number" ? raw.maxContextMessages : DEFAULT_CONFIG.maxContextMessages,
@@ -129,8 +152,23 @@ function saveConfig(config: AdvisorConfig): void {
 }
 
 function getCliString(config: AdvisorConfig): string {
-	// Always use cliCommand + cliArgs from config, so user customizations (e.g. --skip-git-repo-check) take effect.
-	return [config.cliCommand, ...config.cliArgs].join(" ");
+	// Start with the executable.
+	const parts: string[] = [config.cliCommand];
+
+	// If model is set, inject the CLI-specific model flag before other args.
+	if (config.model) {
+		parts.push("--model", config.model);
+	}
+
+	// If reasoningEffort is set, inject the CLI-specific reasoning flags.
+	if (config.reasoningEffort) {
+		parts.push(...reasoningFlag(config.cliCommand, config.reasoningEffort));
+	}
+
+	// Append user-configured cliArgs last so they can override or append.
+	parts.push(...config.cliArgs);
+
+	return parts.join(" ");
 }
 
 const STAGE_LABELS: Record<AdvisorStage, string> = {
@@ -495,20 +533,23 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 						const lines = [
 							"Advisor Configuration",
 							"",
-							`  Status:        ${status}`,
-							`  CLI command:   ${cliDisplay}`,
-							`  Timeout:       ${config.timeoutMs}ms`,
-							`  Max uses/run:  ${config.maxUsesPerRun}`,
-							`  Context msgs:  ${config.maxContextMessages}`,
+							`  Status:          ${status}`,
+							`  CLI command:     ${cliDisplay}`,
+							`  Model:           ${config.model ?? "(CLI default)"}`,
+							`  Reasoning:       ${config.reasoningEffort ?? "(CLI default)"}`,
+							`  Timeout:         ${config.timeoutMs}ms`,
+							`  Max uses/run:    ${config.maxUsesPerRun}`,
+							`  Context msgs:    ${config.maxContextMessages}`,
 							"",
 							"Usage:",
-							"  /advisor on [cli]           Enable advisor (codex|claude|opencode)",
-							"  /advisor off                Disable advisor",
-							"  /advisor config key=value   Set config value",
-							"  /advisor ask                Trigger consultation",
+							"  /advisor on [cli]                Enable advisor (codex|claude|opencode)",
+							"  /advisor off                     Disable advisor",
+							"  /advisor config key=value        Set config value",
+							"  /advisor ask                     Trigger consultation",
 							"",
-							`Config keys: cliCommand, cliArgs, timeoutMs, maxUsesPerRun, maxContextMessages`,
+							`Config keys: cliCommand, cliArgs, model, reasoningEffort, timeoutMs, maxUsesPerRun, maxContextMessages`,
 							`Valid CLIs: ${VALID_CLI_COMMANDS.join(", ")}`,
+							`Reasoning efforts: ${VALID_REASONING_EFFORTS.join(", ")}`,
 						];
 						ctx.ui.notify(lines.join("\n"), "info");
 						return;
@@ -561,8 +602,20 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 							config.maxContextMessages = num;
 							break;
 						}
+						case "model": {
+							config.model = value.length > 0 ? value : undefined;
+							break;
+						}
+						case "reasoningEffort": {
+							if (!VALID_REASONING_EFFORTS.includes(value)) {
+								ctx.ui.notify(`reasoningEffort must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`, "warning");
+								return;
+							}
+							config.reasoningEffort = value;
+							break;
+						}
 						default:
-							ctx.ui.notify("Unknown config key. Valid keys: cliCommand, cliArgs, timeoutMs, maxUsesPerRun, maxContextMessages", "warning");
+							ctx.ui.notify("Unknown config key. Valid keys: cliCommand, cliArgs, model, reasoningEffort, timeoutMs, maxUsesPerRun, maxContextMessages", "warning");
 							return;
 					}
 
@@ -588,9 +641,11 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 				default: {
 					const status = config.enabled ? ctx.ui.theme.fg("success", "enabled") : ctx.ui.theme.fg("dim", "disabled");
 					const lines = [
-						`Advisor: ${status}`,
-						`CLI:     ${config.cliCommand}`,
-						`Timeout: ${config.timeoutMs}ms`,
+						`Advisor:      ${status}`,
+						`CLI:          ${config.cliCommand}`,
+						`Model:        ${config.model ?? "(CLI default)"}`,
+						`Reasoning:    ${config.reasoningEffort ?? "(CLI default)"}`,
+						`Timeout:      ${config.timeoutMs}ms`,
 						"",
 						"Commands:",
 						"  /advisor on [cli]           Enable advisor (codex|claude|opencode)",

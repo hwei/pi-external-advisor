@@ -15,11 +15,10 @@ The original pi-advisor calls `completeSimple()` through pi's built-in LLM provi
 | Aspect | pi-advisor | pi-external-advisor |
 |--------|-----------|-------------------|
 | LLM backend | pi's provider system (`completeSimple()`) | External CLI (`execSync()`) |
-| Configuration | `provider`, `model`, `maxTokens`, `reasoning` | `cliCommand`, `cliArgs`, `timeoutMs` |
+| Configuration | `provider`, `model`, `maxTokens`, `reasoning` | `cliCommand`, `cliArgs`, `model`, `reasoningEffort`, `timeoutMs` |
 | Command syntax | `/advisor on anthropic/claude-fable-5` | `/advisor on codex` (or `claude` / `opencode`) |
 | TUI display | Token counts (↑↓) | CLI name + elapsed duration |
 | Dependencies | `@earendil-works/pi-ai` | No pi-ai dependency; requires external CLI installed |
-
 ---
 
 ## Prerequisites
@@ -77,10 +76,11 @@ pi -e node_modules/pi-external-advisor/index.ts
 |-----|---------|-------------|
 | `cliCommand` | `codex` | CLI executable name or path |
 | `cliArgs` | `["exec","--sandbox","read-only","--skip-git-repo-check","-"]` | Arguments passed to the CLI |
+| `model` | *(none)* | Override the CLI's default model (e.g. `gpt-5.5`, `anthropic/claude-sonnet-4`). Passed as `--model <value>` |
+| `reasoningEffort` | *(none)* | Reasoning/thinking effort: `low`, `medium`, or `high`. Mapped per-CLI (codex: `-c model_reasoning_effort=`, opencode: `--variant`) |
 | `timeoutMs` | `300000` | Max execution time (5 min) |
 | `maxUsesPerRun` | `3` | Max advisor calls per run |
 | `maxContextMessages` | `18` | Max transcript messages sent to advisor |
-
 ---
 
 ## How it works
