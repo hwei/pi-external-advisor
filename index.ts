@@ -19,7 +19,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { execSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { dirname, join } from "path";
 import { getAgentDir, keyHint, type ExtensionAPI, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { buildAdvisorMessages } from "./src/advisor-messages.ts";
@@ -372,15 +372,39 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			const cliString = getCliString(config);
 			const useJsonl = CLI_COMMANDS[config.cliCommand]?.jsonl ?? false;
 			const fullPromptText = buildFullPromptText(advisorPrompt, advisorMessages);
-
 			const startTime = Date.now();
 			try {
-				const rawOutput = execSync(cliString, {
-					input: fullPromptText,
-					encoding: "utf-8",
+			const rawOutput = await new Promise<string>((resolve, reject) => {
+				const [cmd, ...args] = cliString.split(/\s+/).filter(Boolean);
+				const child = spawn(cmd, args, {
+					stdio: ["pipe", "pipe", "pipe"],
 					timeout: config.timeoutMs,
-					maxBuffer: 10 * 1024 * 1024,
 				});
+
+				let stdout = "";
+				let stderr = "";
+				child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
+				child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
+
+				child.on("error", (err) => reject(err));
+				child.on("close", (code) => {
+					if (code === 0) {
+						resolve(stdout);
+					} else {
+						const errMsg = (stderr || stdout || `exit code ${code}`).slice(0, 500);
+						reject(new Error(`Process exited with code ${code}: ${errMsg}`));
+					}
+				});
+
+				// Pipe prompt to the CLI's stdin
+				child.stdin?.write(fullPromptText);
+				child.stdin?.end();
+
+				// Allow cancellation via AbortSignal
+				if (signal && !signal.aborted) {
+					signal.addEventListener("abort", () => child.kill(), { once: true });
+				}
+			});
 				const elapsed = Date.now() - startTime;
 
 				const adviceText = useJsonl ? parseJsonlOutput(rawOutput) : rawOutput.trim();
