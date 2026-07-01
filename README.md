@@ -14,9 +14,9 @@ The original pi-advisor calls `completeSimple()` through pi's built-in LLM provi
 
 | Aspect | pi-advisor | pi-external-advisor |
 |--------|-----------|-------------------|
-| LLM backend | pi's provider system (`completeSimple()`) | External CLI (`execSync()`) |
-| Configuration | `provider`, `model`, `maxTokens`, `reasoning` | `cliCommand`, `cliArgs`, `model`, `reasoningEffort`, `timeoutMs` |
-| Command syntax | `/advisor on anthropic/claude-fable-5` | `/advisor on codex` (or `claude` / `opencode`) |
+| LLM backend | pi's provider system (`completeSimple()`) | External CLI (`spawn()`) |
+| Configuration | `provider`, `model`, `maxTokens`, `reasoning` | `cliCommand`, `model`, `reasoningEffort`, `timeoutMs` |
+| Command syntax | `/advisor on anthropic/claude-fable-5` | `/advisor on codex` (or `/advisor on codex gpt-5.5 high`) |
 | TUI display | Token counts (↑↓) | CLI name + elapsed duration |
 | Dependencies | `@earendil-works/pi-ai` | No pi-ai dependency; requires external CLI installed |
 ---
@@ -64,7 +64,7 @@ pi -e node_modules/pi-external-advisor/index.ts
 
 | Command | Description |
 |---------|-------------|
-| `/advisor on [cli]` | Enable advisor with specified CLI (`codex`, `claude`, `opencode`, or custom path) |
+| `/advisor on [cli] [model] [reasoning]` | Enable advisor with optional model + reasoning effort (`codex`, `claude`, `opencode`, or custom path) |
 | `/advisor off` | Disable advisor |
 | `/advisor config` | Show full configuration |
 | `/advisor config key=value` | Set a config value |
@@ -74,9 +74,8 @@ pi -e node_modules/pi-external-advisor/index.ts
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `cliCommand` | `codex` | CLI executable name or path |
-| `cliArgs` | `["exec","--sandbox","read-only","--skip-git-repo-check","-"]` | Arguments passed to the CLI |
-| `model` | *(none)* | Override the CLI's default model (e.g. `gpt-5.5`, `anthropic/claude-sonnet-4`). Passed as `--model <value>` |
+| `cliCommand` | `codex` | CLI executable name or path (`codex`, `claude`, `opencode`, or custom path) |
+| `model` | *(none)* | Override the CLI's default model (e.g. `gpt-5.5`, `sonnet-4`). Passed as `--model <value>` |
 | `reasoningEffort` | *(none)* | Reasoning/thinking effort: `low`, `medium`, or `high`. Mapped per-CLI (codex: `-c model_reasoning_effort=`, opencode: `--variant`) |
 | `timeoutMs` | `300000` | Max execution time (5 min) |
 | `maxUsesPerRun` | `3` | Max advisor calls per run |

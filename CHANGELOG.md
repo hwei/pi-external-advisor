@@ -1,3 +1,28 @@
+## [0.5.0] - 2026-07-01
+
+### Added
+- Tab completions for `model` and `reasoningEffort` values in `/advisor config` — model names
+  are suggested per-CLI (codex, claude, opencode).
+- Tab completions for `/advisor on` chain: `cli [model] [reasoning-effort]` — Tab-complete
+  CLI, then model, then reasoning effort in one command.
+- `MODEL_SUGGESTIONS` lookup — each CLI backend has curated model suggestions.
+- Enhanced `/advisor on` syntax: `/advisor on codex gpt-5.5 high` sets CLI + model +
+  reasoning effort in one command.
+
+### Changed
+- Removed `cliArgs` from `AdvisorConfig` and `advisor.json`. CLI arguments are now
+  auto-generated at runtime from `CLI_DEFS` base args + `model`/`reasoningEffort` flags.
+- `CLI_COMMANDS` replaced by `CLI_DEFS` — stores `baseArgs: string[]` instead of
+  a combined `cmd: string`.
+- `getCliString()` split into `getCliDefArgs()` + `getCliArgs()` + `getCliString()`.
+  The new `getCliArgs()` builds arguments dynamically from the CLI definition,
+  eliminating the error-prone `cliArgs` config field.
+- Config display shows the fully resolved CLI command; help text lists all valid keys.
+
+### Fixed
+- Windows ENOENT error when spawning `codex` CLI — `spawn()` now uses `shell: true`,
+  enabling execution of npm `.cmd` wrapper files via `cmd.exe`.
+
 ## [0.4.0] - 2026-06-30
 
 ### Added
