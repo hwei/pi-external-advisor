@@ -2,8 +2,8 @@
  * Advisor Extension — External Agent Variant
  *
  * Fork of pi-advisor that replaces pi's built-in LLM provider call with an
- * external agent CLI (Codex CLI, Claude CLI, OpenCode, etc.) for strategic
- * guidance on complex decisions.
+ * external agent CLI (Codex CLI or Claude CLI) for strategic guidance on
+ * complex decisions.
  *
  * The advisor:
  * - Sees a curated transcript plus the executor's current system prompt
@@ -12,16 +12,42 @@
  * - Is invoked at the executor's discretion
  *
  * Commands:
- * - /advisor on [cli]        — Enable advisor tool with specified CLI (persists to config)
+ * - /advisor on [cli]         — Enable advisor tool with specified CLI (persists to config)
  * - /advisor off              — Disable advisor tool (persists to config)
- * - /advisor config [key=val] — Show/edit advisor configuration
+ * - /advisor config           — Open interactive settings menu (or key=value to edit directly)
  * - /advisor                  — Show status or manually trigger consultation
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { spawn } from "node:child_process";
 import { dirname, join } from "path";
-import { getAgentDir, keyHint, type ExtensionAPI, type ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
+import {
+	getAgentDir,
+	getSelectListTheme,
+	getSettingsListTheme,
+	keyHint,
+	type ExtensionAPI,
+	type ExtensionCommandContext,
+	type ToolRenderResultOptions,
+} from "@earendil-works/pi-coding-agent";
+import {
+	effortsForModel,
+	loadClaudeCatalog,
+	loadCodexCatalog,
+	STATIC_CATALOGS,
+	validateCliSettings,
+	type CliCatalog,
+} from "./src/advisor-cli.ts";
+import {
+	DEFAULT_CONFIG,
+	isCliName,
+	normalizeConfig,
+	SUPPORTED_CLIS,
+	type AdvisorConfig,
+	type CliName,
+	type CliSettings,
+	type NormalizedConfig,
+} from "./src/advisor-config.ts";
 import { buildAdvisorMessages } from "./src/advisor-messages.ts";
 import {
 	buildExecutorSignals,
@@ -32,18 +58,8 @@ import {
 	type AdvisorStageInfo,
 	type RunToolEvent,
 } from "./src/advisor-signals.ts";
-import { Box, Container, Spacer, Text } from "@earendil-works/pi-tui";
+import { Box, Container, Input, SelectList, SettingsList, Spacer, Text, type Component, type SelectItem, type SettingItem } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-
-interface AdvisorConfig {
-	enabled: boolean;
-	cliCommand: string;       // "codex" | "claude" | "opencode" | custom path
-	model?: string;           // optional model override (e.g. "gpt-5.5" for codex, "anthropic/claude-sonnet-4" for opencode)
-	reasoningEffort?: string; // optional reasoning effort: "low" | "medium" | "high"
-	timeoutMs: number;
-	maxUsesPerRun: number;
-	maxContextMessages: number;
-}
 
 interface AdvisorUsage {
 	elapsedMs: number;
@@ -59,47 +75,12 @@ interface AdvisorDetails {
 	pendingElapsedMs?: number;
 }
 
-const VALID_CLI_COMMANDS = ["codex", "claude", "opencode"];
-
-const VALID_REASONING_EFFORTS = ["low", "medium", "high"];
-
-const CLI_DEFS: Record<string, { baseArgs: string[]; jsonl: boolean }> = {
-	codex:   { baseArgs: ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"], jsonl: true },
-	claude:  { baseArgs: ["-p"], jsonl: false },
-	opencode:{ baseArgs: ["exec", "--sandbox", "read-only", "-"], jsonl: true },
+const CLI_DEFS: Record<CliName, { baseArgs: string[]; jsonl: boolean }> = {
+	codex:  { baseArgs: ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"], jsonl: true },
+	claude: { baseArgs: ["-p"], jsonl: false },
 };
 
-/** Model name suggestions per CLI — not exhaustive, just convenient tab-completion hints. */
-const MODEL_SUGGESTIONS: Record<string, string[]> = {
-	codex:   ["gpt-5.5", "o4", "o4-mini", "o3", "o3-mini", "gpt-4.1", "gpt-4.1-mini"],
-	claude:  ["sonnet-4", "opus-4", "haiku-3.5", "anthropic/claude-sonnet-4", "anthropic/claude-opus-4"],
-	opencode:["anthropic/claude-sonnet-4", "gpt-5.5", "o4", "o4-mini"],
-};
-
-/** Map (cliCommand, reasoningEffort) → CLI-specific flag + value. */
-function reasoningFlag(cli: string, effort: string): string[] {
-	switch (cli) {
-		case "codex":
-			return ["-c", `model_reasoning_effort=${effort}`];
-		case "claude":
-			// claude -p doesn't support reasoning effort directly; skip
-			return [];
-		case "opencode":
-			return ["--variant", effort];
-		default:
-			return ["-c", `model_reasoning_effort=${effort}`];
-	}
-}
-
-const DEFAULT_CONFIG: AdvisorConfig = {
-	enabled: false,
-	cliCommand: "codex",
-	model: undefined,
-	reasoningEffort: undefined,
-	timeoutMs: 300_000,
-	maxUsesPerRun: 3,
-	maxContextMessages: 18,
-};
+const CLI_DEFAULT_LABEL = "(CLI default)";
 
 const MAX_SYSTEM_PROMPT_CHARS = 12000;
 const RECENT_TOOL_SUMMARY_COUNT = 8;
@@ -130,22 +111,13 @@ function configPath(): string {
 	return join(getAgentDir(), "advisor.json");
 }
 
-function loadConfig(): AdvisorConfig {
+function loadConfig(): NormalizedConfig {
 	const path = configPath();
-	if (!existsSync(path)) return { ...DEFAULT_CONFIG };
+	if (!existsSync(path)) return { config: structuredClone(DEFAULT_CONFIG), notes: [] };
 	try {
-		const raw = JSON.parse(readFileSync(path, "utf-8"));
-		return {
-			enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled,
-			cliCommand: typeof raw.cliCommand === "string" ? raw.cliCommand : DEFAULT_CONFIG.cliCommand,
-			model: typeof raw.model === "string" && raw.model.length > 0 ? raw.model : DEFAULT_CONFIG.model,
-			reasoningEffort: VALID_REASONING_EFFORTS.includes(raw.reasoningEffort) ? raw.reasoningEffort : DEFAULT_CONFIG.reasoningEffort,
-			timeoutMs: typeof raw.timeoutMs === "number" ? raw.timeoutMs : DEFAULT_CONFIG.timeoutMs,
-			maxUsesPerRun: typeof raw.maxUsesPerRun === "number" ? raw.maxUsesPerRun : DEFAULT_CONFIG.maxUsesPerRun,
-			maxContextMessages: typeof raw.maxContextMessages === "number" ? raw.maxContextMessages : DEFAULT_CONFIG.maxContextMessages,
-		};
+		return normalizeConfig(JSON.parse(readFileSync(path, "utf-8")));
 	} catch {
-		return { ...DEFAULT_CONFIG };
+		return { config: structuredClone(DEFAULT_CONFIG), notes: [] };
 	}
 }
 
@@ -156,22 +128,19 @@ function saveConfig(config: AdvisorConfig): void {
 	writeFileSync(path, JSON.stringify(config, null, 2), "utf-8");
 }
 
-function getCliDefArgs(cliCommand: string): string[] {
-	const def = CLI_DEFS[cliCommand];
-	return def ? [...def.baseArgs] : [];
-}
-
 function getCliArgs(config: AdvisorConfig): string[] {
-	const args: string[] = getCliDefArgs(config.cliCommand);
+	const cli = config.cliCommand;
+	const settings = config.clis[cli];
+	const args = [...CLI_DEFS[cli].baseArgs];
 
-	// If model is set, inject the CLI-specific model flag before other args.
-	if (config.model) {
-		args.unshift("--model", config.model);
+	if (settings.model) {
+		args.unshift("--model", settings.model);
 	}
 
-	// If reasoningEffort is set, append CLI-specific reasoning flags.
-	if (config.reasoningEffort) {
-		args.push(...reasoningFlag(config.cliCommand, config.reasoningEffort));
+	if (settings.reasoningEffort) {
+		args.push(...(cli === "codex"
+			? ["-c", `model_reasoning_effort=${settings.reasoningEffort}`]
+			: ["--effort", settings.reasoningEffort]));
 	}
 
 	return args;
@@ -288,9 +257,35 @@ function buildFullPromptText(advisorPrompt: string, advisorMessages: unknown[]):
 }
 
 export default function advisorExtension(pi: ExtensionAPI) {
-	let config = loadConfig();
+	let config = loadConfig().config;
 	let usesThisRun = 0;
 	let runToolEvents: RunToolEvent[] = [];
+
+	// Catalog discovery is async (claude runs `claude --help`); cache per session.
+	const catalogPromises: Partial<Record<CliName, Promise<CliCatalog>>> = {};
+	const catalogCache: Partial<Record<CliName, CliCatalog>> = {};
+
+	function getCatalog(cli: CliName): Promise<CliCatalog> {
+		let promise = catalogPromises[cli];
+		if (!promise) {
+			promise = (cli === "codex" ? Promise.resolve().then(() => loadCodexCatalog()) : loadClaudeCatalog())
+				.catch(() => STATIC_CATALOGS[cli])
+				.then((catalog) => {
+					catalogCache[cli] = catalog;
+					return catalog;
+				});
+			catalogPromises[cli] = promise;
+		}
+		return promise;
+	}
+
+	function catalogSync(cli: CliName): CliCatalog {
+		return catalogCache[cli] ?? STATIC_CATALOGS[cli];
+	}
+
+	function currentSettings(): CliSettings {
+		return config.clis[config.cliCommand];
+	}
 
 	pi.on("agent_start", async (_, ctx) => {
 		usesThisRun = 0;
@@ -306,9 +301,23 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		ctx.ui.setStatus("advisor-nudge", hint ?? undefined);
 	});
 
-	pi.on("session_start", async () => {
-		config = loadConfig();
+	pi.on("session_start", async (_event, ctx) => {
+		const { config: loaded, notes } = loadConfig();
+		config = loaded;
 		updateToolRegistration();
+		if (notes.length > 0) {
+			saveConfig(config);
+			ctx.ui.notify(`Advisor config migrated:\n- ${notes.join("\n- ")}`, "warning");
+		}
+		// Prefetch the inactive CLI's catalog too, so the menu and completions have data ready.
+		void getCatalog(config.cliCommand === "codex" ? "claude" : "codex");
+		const catalog = await getCatalog(config.cliCommand);
+		const { settings, warnings } = validateCliSettings(currentSettings(), catalog);
+		if (warnings.length > 0) {
+			config.clis[config.cliCommand] = settings;
+			saveConfig(config);
+			ctx.ui.notify(`Advisor config auto-corrected (${config.cliCommand}):\n- ${warnings.join("\n- ")}`, "warning");
+		}
 	});
 
 	function updateToolRegistration() {
@@ -343,7 +352,7 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 		}),
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			config = loadConfig();
+			config = loadConfig().config;
 			ctx.ui.setStatus("advisor-nudge", undefined);
 
 			if (usesThisRun >= config.maxUsesPerRun) {
@@ -380,7 +389,7 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			const advisorPrompt = buildAdvisorPrompt(executorSystemPrompt, buildActiveToolsSummary(pi));
 
 			const cliString = getCliString(config);
-			const useJsonl = CLI_DEFS[config.cliCommand]?.jsonl ?? false;
+			const useJsonl = CLI_DEFS[config.cliCommand].jsonl;
 			const fullPromptText = buildFullPromptText(advisorPrompt, advisorMessages);
 			const startTime = Date.now();
 			// Heartbeat so the TUI shows a live "consulting…" box with elapsed time.
@@ -530,6 +539,306 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 		},
 	});
 
+	// ---------------------------------------------------------------------
+	// Interactive settings menu (/advisor config)
+	// ---------------------------------------------------------------------
+
+	type SubmenuComponent = Component & { handleInput?: (data: string) => void };
+	type ExtensionTheme = Parameters<Parameters<ExtensionCommandContext["ui"]["custom"]>[0]>[1];
+
+	/** A submenu showing a SelectList, optionally with a "custom…" entry that swaps to a text input. */
+	function choiceSubmenu(
+		theme: ExtensionTheme,
+		title: string,
+		options: SelectItem[],
+		opts: { current?: string; allowCustom?: boolean },
+		done: (value?: string) => void,
+	): SubmenuComponent {
+		const CUSTOM_VALUE = " custom";
+		let view: Container;
+		let handler: (data: string) => void;
+
+		const buildContainer = (): Container => {
+			const container = new Container();
+			container.addChild(new Text(theme.fg("accent", theme.bold(title)), 1, 1));
+			return container;
+		};
+
+		const showInput = () => {
+			const container = buildContainer();
+			const input = new Input();
+			input.focused = true;
+			if (opts.current && opts.current !== CLI_DEFAULT_LABEL) input.setValue(opts.current);
+			input.onSubmit = (value) => {
+				const trimmed = value.trim();
+				done(trimmed === "" ? CLI_DEFAULT_LABEL : trimmed);
+			};
+			input.onEscape = () => done(undefined);
+			container.addChild(input);
+			container.addChild(new Text(theme.fg("dim", "Enter to confirm · empty for CLI default · Esc to cancel"), 1, 0));
+			view = container;
+			handler = (data) => input.handleInput(data);
+		};
+
+		const showList = () => {
+			const container = buildContainer();
+			const items = [...options];
+			if (opts.allowCustom) {
+				items.push({ value: CUSTOM_VALUE, label: "custom…", description: "Type any value (e.g. a full model ID)" });
+			}
+			const list = new SelectList(items, 10, getSelectListTheme());
+			const currentIndex = items.findIndex((item) => item.value === opts.current);
+			if (currentIndex >= 0) list.setSelectedIndex(currentIndex);
+			list.onCancel = () => done(undefined);
+			list.onSelect = (item) => {
+				if (item.value === CUSTOM_VALUE) {
+					showInput();
+					return;
+				}
+				done(item.value);
+			};
+			container.addChild(list);
+			view = container;
+			handler = (data) => list.handleInput(data);
+		};
+
+		showList();
+		return {
+			render: (width: number) => view.render(width),
+			invalidate: () => view.invalidate(),
+			handleInput: (data: string) => handler(data),
+		};
+	}
+
+	/** A submenu with a single text input, validated on submit. */
+	function inputSubmenu(
+		theme: ExtensionTheme,
+		ctx: ExtensionCommandContext,
+		title: string,
+		current: string,
+		validate: (value: string) => string | undefined,
+		done: (value?: string) => void,
+	): SubmenuComponent {
+		const container = new Container();
+		container.addChild(new Text(theme.fg("accent", theme.bold(title)), 1, 1));
+		const input = new Input();
+		input.focused = true;
+		input.setValue(current);
+		input.onSubmit = (value) => {
+			const trimmed = value.trim();
+			const error = validate(trimmed);
+			if (error) {
+				ctx.ui.notify(error, "warning");
+				done(undefined);
+				return;
+			}
+			done(trimmed);
+		};
+		input.onEscape = () => done(undefined);
+		container.addChild(input);
+		container.addChild(new Text(theme.fg("dim", "Enter to confirm · Esc to cancel"), 1, 0));
+		return {
+			render: (width: number) => container.render(width),
+			invalidate: () => container.invalidate(),
+			handleInput: (data: string) => input.handleInput(data),
+		};
+	}
+
+	function positiveIntValidator(min: number, label: string): (value: string) => string | undefined {
+		return (value) => {
+			const num = Number.parseInt(value, 10);
+			if (Number.isNaN(num) || num < min || String(num) !== value) {
+				return `${label} must be an integer ≥ ${min}`;
+			}
+			return undefined;
+		};
+	}
+
+	async function openConfigMenu(ctx: ExtensionCommandContext): Promise<void> {
+		// Make sure both catalogs are discovered before the menu renders.
+		await Promise.all([getCatalog("codex"), getCatalog("claude")]);
+
+		await ctx.ui.custom<undefined>((_tui, theme, _kb, done) => {
+			const display = (value?: string) => value ?? CLI_DEFAULT_LABEL;
+
+			const items: SettingItem[] = [
+				{
+					id: "enabled",
+					label: "Enabled",
+					currentValue: config.enabled ? "on" : "off",
+					values: ["on", "off"],
+					description: "Register the advisor tool for the executor",
+				},
+				{
+					id: "cli",
+					label: "CLI",
+					currentValue: config.cliCommand,
+					values: [...SUPPORTED_CLIS],
+					description: "External agent CLI. Model and reasoning effort are saved per CLI.",
+				},
+				{
+					id: "model",
+					label: "Model",
+					currentValue: display(currentSettings().model),
+					description: "Model passed via --model (saved per CLI)",
+					submenu: (_current, submenuDone) => {
+						const catalog = catalogSync(config.cliCommand);
+						const options: SelectItem[] = [
+							{ value: CLI_DEFAULT_LABEL, label: CLI_DEFAULT_LABEL, description: "Use the CLI's own configured model" },
+							...catalog.models.map((m) => ({
+								value: m.id,
+								label: m.id,
+								description: m.efforts?.length ? `efforts: ${m.efforts.join(", ")}` : undefined,
+							})),
+						];
+						return choiceSubmenu(theme, `Model (${config.cliCommand})`, options, {
+							current: display(currentSettings().model),
+							// When the catalog is exhaustive there is nothing valid outside it.
+							allowCustom: !catalog.modelsComplete,
+						}, submenuDone);
+					},
+				},
+				{
+					id: "reasoningEffort",
+					label: "Reasoning effort",
+					currentValue: display(currentSettings().reasoningEffort),
+					description: "Reasoning effort (saved per CLI; options depend on the selected model)",
+					submenu: (_current, submenuDone) => {
+						const catalog = catalogSync(config.cliCommand);
+						const efforts = effortsForModel(catalog, currentSettings().model);
+						const options: SelectItem[] = [
+							{ value: CLI_DEFAULT_LABEL, label: CLI_DEFAULT_LABEL, description: "Use the CLI's own default effort" },
+							...efforts.map((effort) => ({ value: effort, label: effort })),
+						];
+						return choiceSubmenu(theme, `Reasoning effort (${config.cliCommand})`, options, {
+							current: display(currentSettings().reasoningEffort),
+						}, submenuDone);
+					},
+				},
+				{
+					id: "timeoutMs",
+					label: "Timeout (ms)",
+					currentValue: String(config.timeoutMs),
+					description: "Max time to wait for the advisor CLI",
+					submenu: (current, submenuDone) =>
+						inputSubmenu(theme, ctx, "Timeout (ms)", current, positiveIntValidator(5000, "timeoutMs"), submenuDone),
+				},
+				{
+					id: "maxUsesPerRun",
+					label: "Max uses per run",
+					currentValue: String(config.maxUsesPerRun),
+					description: "Advisor consultations allowed per agent run",
+					submenu: (current, submenuDone) =>
+						inputSubmenu(theme, ctx, "Max uses per run", current, positiveIntValidator(1, "maxUsesPerRun"), submenuDone),
+				},
+				{
+					id: "maxContextMessages",
+					label: "Context messages",
+					currentValue: String(config.maxContextMessages),
+					description: "Transcript messages shared with the advisor",
+					submenu: (current, submenuDone) =>
+						inputSubmenu(theme, ctx, "Context messages", current, positiveIntValidator(4, "maxContextMessages"), submenuDone),
+				},
+			];
+
+			const list = new SettingsList(
+				items,
+				items.length + 2,
+				getSettingsListTheme(),
+				(id, value) => applyMenuChange(id, value, list, ctx),
+				() => done(undefined),
+			);
+
+			const container = new Container();
+			container.addChild(new Text(theme.fg("accent", theme.bold("Advisor Settings")), 1, 1));
+			container.addChild(list);
+			return {
+				render: (width: number) => container.render(width),
+				invalidate: () => container.invalidate(),
+				handleInput: (data: string) => list.handleInput(data),
+			};
+		});
+	}
+
+	function applyMenuChange(id: string, value: string, list: SettingsList, ctx: ExtensionCommandContext): void {
+		const display = (v?: string) => v ?? CLI_DEFAULT_LABEL;
+		switch (id) {
+			case "enabled": {
+				config.enabled = value === "on";
+				updateToolRegistration();
+				break;
+			}
+			case "cli": {
+				if (!isCliName(value)) return;
+				config.cliCommand = value;
+				list.updateValue("model", display(currentSettings().model));
+				list.updateValue("reasoningEffort", display(currentSettings().reasoningEffort));
+				break;
+			}
+			case "model": {
+				const settings = currentSettings();
+				settings.model = value === CLI_DEFAULT_LABEL ? undefined : value;
+				list.updateValue("model", display(settings.model));
+				// The new model may not support the currently selected effort.
+				const { settings: fixed, warnings } = validateCliSettings(settings, catalogSync(config.cliCommand));
+				if (warnings.length > 0) {
+					config.clis[config.cliCommand] = fixed;
+					list.updateValue("reasoningEffort", display(fixed.reasoningEffort));
+					ctx.ui.notify(warnings.join("\n"), "warning");
+				}
+				break;
+			}
+			case "reasoningEffort": {
+				currentSettings().reasoningEffort = value === CLI_DEFAULT_LABEL ? undefined : value;
+				list.updateValue("reasoningEffort", display(currentSettings().reasoningEffort));
+				break;
+			}
+			case "timeoutMs": {
+				config.timeoutMs = Number.parseInt(value, 10);
+				break;
+			}
+			case "maxUsesPerRun": {
+				config.maxUsesPerRun = Number.parseInt(value, 10);
+				break;
+			}
+			case "maxContextMessages": {
+				config.maxContextMessages = Number.parseInt(value, 10);
+				break;
+			}
+			default:
+				return;
+		}
+		saveConfig(config);
+	}
+
+	function showConfigText(ctx: ExtensionCommandContext): void {
+		const status = config.enabled ? ctx.ui.theme.fg("success", "enabled") : ctx.ui.theme.fg("dim", "disabled");
+		const settings = currentSettings();
+		const lines = [
+			"Advisor Configuration",
+			"",
+			`  Status:          ${status}`,
+			`  CLI command:     → ${getCliString(config)}`,
+			`  Model:           ${settings.model ?? CLI_DEFAULT_LABEL}`,
+			`  Reasoning:       ${settings.reasoningEffort ?? CLI_DEFAULT_LABEL}`,
+			`  Timeout:         ${config.timeoutMs}ms`,
+			`  Max uses/run:    ${config.maxUsesPerRun}`,
+			`  Context msgs:    ${config.maxContextMessages}`,
+			"",
+			"Usage:",
+			"  /advisor on [cli]              Enable advisor (codex|claude)",
+			"  /advisor off                   Disable advisor",
+			"  /advisor config                Open interactive settings menu",
+			"  /advisor config key=value      Set config value directly",
+			"  /advisor ask                   Trigger consultation",
+			"",
+			`Config keys: cliCommand, model, reasoningEffort, timeoutMs, maxUsesPerRun, maxContextMessages`,
+			`Valid CLIs: ${SUPPORTED_CLIS.join(", ")}`,
+			`Reasoning efforts (${config.cliCommand}): ${effortsForModel(catalogSync(config.cliCommand), settings.model).join(", ")}`,
+		];
+		ctx.ui.notify(lines.join("\n"), "info");
+	}
+
 	pi.registerCommand("advisor", {
 		description: "Manage advisor tool: on, off, config, ask",
 		getArgumentCompletions: (prefix) => {
@@ -541,29 +850,9 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			}
 
 			const parts = trimmed.split(/\s+/);
-			if (parts[0] === "on") {
-				if (parts.length === 2) {
-					// Completing CLI name
-					const lastPart = parts[1];
-					const matches = VALID_CLI_COMMANDS.filter((c) => c.startsWith(lastPart));
-					return matches.length > 0 ? matches.map((c) => ({ value: `on ${c}`, label: c })) : null;
-				}
-				if (parts.length === 3) {
-					// Completing model name for a given CLI
-					const cli = parts[1];
-					const lastPart = parts[2];
-					const suggestions = MODEL_SUGGESTIONS[cli] || [];
-					const matches = suggestions.filter((m) => m.startsWith(lastPart));
-					return matches.length > 0 ? matches.map((m) => ({ value: `on ${cli} ${m}`, label: m })) : null;
-				}
-				if (parts.length === 4) {
-					// Completing reasoning effort
-					const cli = parts[1];
-					const model = parts[2];
-					const lastPart = parts[3];
-					const matches = VALID_REASONING_EFFORTS.filter((r) => r.startsWith(lastPart));
-					return matches.length > 0 ? matches.map((r) => ({ value: `on ${cli} ${model} ${r}`, label: r })) : null;
-				}
+			if (parts[0] === "on" && parts.length === 2) {
+				const matches = SUPPORTED_CLIS.filter((c) => c.startsWith(parts[1]));
+				return matches.length > 0 ? matches.map((c) => ({ value: `on ${c}`, label: c })) : null;
 			}
 
 			if (parts[0] === "config" && parts.length <= 2) {
@@ -572,7 +861,7 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 
 				if (eqIndex === -1) {
 					// Completing key name
-					const keys = ["cliCommand=", "maxUsesPerRun=", "timeoutMs=", "maxContextMessages=", "model=", "reasoningEffort="];
+					const keys = ["cliCommand=", "model=", "reasoningEffort=", "timeoutMs=", "maxUsesPerRun=", "maxContextMessages="];
 					const matches = keys.filter((k) => k.startsWith(lastPart));
 					return matches.length > 0 ? matches.map((k) => ({ value: `config ${k}`, label: k })) : null;
 				}
@@ -582,18 +871,19 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 				const val = lastPart.slice(eqIndex + 1);
 
 				if (key === "model=") {
-					const suggestions = MODEL_SUGGESTIONS[config.cliCommand] || [];
+					const suggestions = catalogSync(config.cliCommand).models.map((m) => m.id);
 					const matches = suggestions.filter((m) => m.startsWith(val));
 					return matches.length > 0 ? matches.map((m) => ({ value: `config model=${m}`, label: m })) : null;
 				}
 
 				if (key === "reasoningEffort=") {
-					const matches = VALID_REASONING_EFFORTS.filter((r) => r.startsWith(val));
+					const efforts = effortsForModel(catalogSync(config.cliCommand), currentSettings().model);
+					const matches = efforts.filter((r) => r.startsWith(val));
 					return matches.length > 0 ? matches.map((r) => ({ value: `config reasoningEffort=${r}`, label: r })) : null;
 				}
 
 				if (key === "cliCommand=") {
-					const matches = VALID_CLI_COMMANDS.filter((c) => c.startsWith(val));
+					const matches = SUPPORTED_CLIS.filter((c) => c.startsWith(val));
 					return matches.length > 0 ? matches.map((c) => ({ value: `config cliCommand=${c}`, label: c })) : null;
 				}
 			}
@@ -607,36 +897,23 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 
 			switch (subcommand) {
 				case "on": {
-					let cli = config.cliCommand;
-					let model: string | undefined;
-					let reasoningEffort: string | undefined;
-
 					if (rest) {
-						const tokens = rest.trim().split(/\s+/);
-						const firstToken = tokens[0];
-
-						if (VALID_CLI_COMMANDS.includes(firstToken) || firstToken.includes("/")) {
-							cli = firstToken;
-							model = tokens[1] || undefined;
-							reasoningEffort = tokens[2] && VALID_REASONING_EFFORTS.includes(tokens[2]) ? tokens[2] : undefined;
-						} else {
-							// Bare model name without CLI change
-							model = firstToken;
-							reasoningEffort = tokens[1] && VALID_REASONING_EFFORTS.includes(tokens[1]) ? tokens[1] : undefined;
+						const cli = rest.trim().split(/\s+/)[0];
+						if (!isCliName(cli)) {
+							ctx.ui.notify(`Unknown CLI "${cli}". Valid CLIs: ${SUPPORTED_CLIS.join(", ")}`, "warning");
+							return;
 						}
+						config.cliCommand = cli;
 					}
-
-					config.cliCommand = cli;
-					if (model) config.model = model;
-					if (reasoningEffort) config.reasoningEffort = reasoningEffort;
 					config.enabled = true;
 					saveConfig(config);
 					updateToolRegistration();
+					const settings = currentSettings();
 					ctx.ui.notify(
 						`Advisor enabled: ${config.cliCommand}` +
-						(config.model ? ` (model: ${config.model})` : "") +
-						(config.reasoningEffort ? ` (reasoning: ${config.reasoningEffort})` : "") +
-						`\nRun "config" to review, or "ask" to consult.`,
+						(settings.model ? ` (model: ${settings.model})` : "") +
+						(settings.reasoningEffort ? ` (reasoning: ${settings.reasoningEffort})` : "") +
+						`\nRun "/advisor config" to adjust, or "/advisor ask" to consult.`,
 						"info",
 					);
 					break;
@@ -652,35 +929,15 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 
 				case "config": {
 					if (!rest) {
-						const status = config.enabled ? ctx.ui.theme.fg("success", "enabled") : ctx.ui.theme.fg("dim", "disabled");
-						const resolvedCmd = getCliString(config);
-						const cliDisplay = `→ ${resolvedCmd}`;
-						const lines = [
-							"Advisor Configuration",
-							"",
-							`  Status:          ${status}`,
-							`  CLI command:     ${cliDisplay}`,
-							`  Model:           ${config.model ?? "(CLI default)"}`,
-							`  Reasoning:       ${config.reasoningEffort ?? "(CLI default)"}`,
-							`  Timeout:         ${config.timeoutMs}ms`,
-							`  Max uses/run:    ${config.maxUsesPerRun}`,
-							`  Context msgs:    ${config.maxContextMessages}`,
-							"",
-							"Usage:",
-							"  /advisor on [cli] [model] [reasoning]    Enable advisor with optional settings",
-							"  /advisor off                             Disable advisor",
-							"  /advisor config key=value                Set config value",
-							"  /advisor ask                             Trigger consultation",
-							"",
-							`Config keys: cliCommand, model, reasoningEffort, timeoutMs, maxUsesPerRun, maxContextMessages`,
-							`Valid CLIs: ${VALID_CLI_COMMANDS.join(", ")}`,
-							`Reasoning efforts: ${VALID_REASONING_EFFORTS.join(", ")}`,
-						];
-						ctx.ui.notify(lines.join("\n"), "info");
+						if (ctx.hasUI) {
+							await openConfigMenu(ctx);
+						} else {
+							showConfigText(ctx);
+						}
 						return;
 					}
 
-					const match = rest.match(/^(\w+)=(.+)$/);
+					const match = rest.match(/^(\w+)=(.*)$/);
 					if (!match) {
 						ctx.ui.notify("Invalid format. Use: /advisor config key=value", "warning");
 						return;
@@ -689,8 +946,8 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 					const [, key, value] = match;
 					switch (key) {
 						case "cliCommand": {
-							if (!VALID_CLI_COMMANDS.includes(value) && !value.includes("/")) {
-								ctx.ui.notify(`cliCommand must be one of: ${VALID_CLI_COMMANDS.join(", ")}", or a custom path`, "warning");
+							if (!isCliName(value)) {
+								ctx.ui.notify(`cliCommand must be one of: ${SUPPORTED_CLIS.join(", ")}`, "warning");
 								return;
 							}
 							config.cliCommand = value;
@@ -724,15 +981,30 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 							break;
 						}
 						case "model": {
-							config.model = value.length > 0 ? value : undefined;
+							if (value.length === 0) {
+								currentSettings().model = undefined;
+								break;
+							}
+							const catalog = await getCatalog(config.cliCommand);
+							if (catalog.modelsComplete && !catalog.models.some((m) => m.id === value)) {
+								ctx.ui.notify(`Unknown ${config.cliCommand} model "${value}". Valid models: ${catalog.models.map((m) => m.id).join(", ")}`, "warning");
+								return;
+							}
+							currentSettings().model = value;
 							break;
 						}
 						case "reasoningEffort": {
-							if (!VALID_REASONING_EFFORTS.includes(value)) {
-								ctx.ui.notify(`reasoningEffort must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`, "warning");
+							if (value.length === 0) {
+								currentSettings().reasoningEffort = undefined;
+								break;
+							}
+							const catalog = await getCatalog(config.cliCommand);
+							const efforts = effortsForModel(catalog, currentSettings().model);
+							if (!efforts.includes(value)) {
+								ctx.ui.notify(`reasoningEffort must be one of: ${efforts.join(", ")}`, "warning");
 								return;
 							}
-							config.reasoningEffort = value;
+							currentSettings().reasoningEffort = value;
 							break;
 						}
 						default:
@@ -741,7 +1013,8 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 					}
 
 					saveConfig(config);
-					ctx.ui.notify(`Set ${key}=${value}`, "info");
+					const scope = key === "model" || key === "reasoningEffort" ? ` (${config.cliCommand})` : "";
+					ctx.ui.notify(`Set ${key}=${value}${scope}`, "info");
 					break;
 				}
 
@@ -761,17 +1034,18 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 
 				default: {
 					const status = config.enabled ? ctx.ui.theme.fg("success", "enabled") : ctx.ui.theme.fg("dim", "disabled");
+					const settings = currentSettings();
 					const lines = [
 						`Advisor:      ${status}`,
 						`CLI:          ${config.cliCommand}`,
-						`Model:        ${config.model ?? "(CLI default)"}`,
-						`Reasoning:    ${config.reasoningEffort ?? "(CLI default)"}`,
+						`Model:        ${settings.model ?? CLI_DEFAULT_LABEL}`,
+						`Reasoning:    ${settings.reasoningEffort ?? CLI_DEFAULT_LABEL}`,
 						`Timeout:      ${config.timeoutMs}ms`,
 						"",
 						"Commands:",
-						"  /advisor on [cli]           Enable advisor (codex|claude|opencode)",
+						"  /advisor on [cli]           Enable advisor (codex|claude)",
 						"  /advisor off                Disable advisor",
-						"  /advisor config             Show full configuration",
+						"  /advisor config             Open settings menu",
 						"  /advisor ask                Trigger consultation",
 					];
 					ctx.ui.notify(lines.join("\n"), "info");

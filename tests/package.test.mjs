@@ -329,6 +329,7 @@ test('pi can load the package entrypoint as an extension smoke test', () => {
       env: {
         ...process.env,
         HOME: fakeHome,
+        USERPROFILE: fakeHome,
       },
     });
 

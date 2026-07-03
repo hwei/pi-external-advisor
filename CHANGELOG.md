@@ -1,3 +1,31 @@
+## [0.6.0] - 2026-07-03
+
+### Added
+- Interactive settings menu: `/advisor config` (no args) now opens a `/settings`-style TUI
+  menu (SettingsList) covering enabled, CLI, model, reasoning effort, timeout, max uses,
+  and context messages. Falls back to the text summary in non-TUI modes.
+- Dynamic model/effort discovery:
+  - codex: model slugs and per-model supported reasoning efforts are read from
+    `~/.codex/models_cache.json` and `models_catalog_*.json` (exhaustive → strict validation).
+  - claude: effort values and model aliases are parsed from `claude --help`; model names
+    remain free-form (full model IDs accepted via the menu's "custom…" entry).
+- Startup validation: invalid model/reasoningEffort in `advisor.json` is auto-corrected at
+  session start (effort resets to the model's default when known) with a warning notification.
+- claude reasoning effort is now actually applied via `--effort <level>` (previously skipped).
+
+### Changed
+- **Breaking:** `model` and `reasoningEffort` are now stored per CLI under `clis.codex` /
+  `clis.claude` in `advisor.json`, so switching CLIs no longer carries over incompatible
+  settings. Legacy single-slot configs are migrated automatically on load.
+- **Breaking:** `/advisor on` simplified to `/advisor on [cli]`; the positional
+  `[model] [reasoning]` arguments were removed (use `/advisor config` instead).
+- Tab completions for `model=`/`reasoningEffort=` now come from the discovered catalogs
+  instead of the hardcoded `MODEL_SUGGESTIONS` list (which was removed).
+
+### Removed
+- **Breaking:** OpenCode support (`cliCommand=opencode`) and custom CLI paths;
+  `cliCommand` must now be `codex` or `claude`.
+
 ## [0.5.0] - 2026-07-01
 
 ### Added
