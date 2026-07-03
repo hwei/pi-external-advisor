@@ -32,7 +32,7 @@ import {
 	type AdvisorStageInfo,
 	type RunToolEvent,
 } from "./src/advisor-signals.ts";
-import { Container, Spacer, Text } from "@earendil-works/pi-tui";
+import { Box, Container, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 interface AdvisorConfig {
@@ -56,6 +56,7 @@ interface AdvisorDetails {
 	stage?: AdvisorStage;
 	error?: string;
 	message?: string;
+	pendingElapsedMs?: number;
 }
 
 const VALID_CLI_COMMANDS = ["codex", "claude", "opencode"];
@@ -341,7 +342,7 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			stage: Type.Optional(Type.Union([Type.Literal("initial"), Type.Literal("recovery"), Type.Literal("final-check")])),
 		}),
 
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			config = loadConfig();
 			ctx.ui.setStatus("advisor-nudge", undefined);
 
@@ -382,6 +383,13 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			const useJsonl = CLI_DEFS[config.cliCommand]?.jsonl ?? false;
 			const fullPromptText = buildFullPromptText(advisorPrompt, advisorMessages);
 			const startTime = Date.now();
+			// Heartbeat so the TUI shows a live "consulting…" box with elapsed time.
+			const tick = () => onUpdate?.({
+				content: [{ type: "text", text: "" }],
+				details: { callNumber: usesThisRun, stage: stageInfo.stage, pendingElapsedMs: Date.now() - startTime } as AdvisorDetails,
+			});
+			tick();
+			const ticker = setInterval(tick, 1000);
 			try {
 			const rawOutput = await new Promise<string>((resolve, reject) => {
 				const [cmd, ...args] = cliString.split(/\s+/).filter(Boolean);
@@ -410,9 +418,18 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 				child.stdin?.write(fullPromptText);
 				child.stdin?.end();
 
-				// Allow cancellation via AbortSignal
+				// Allow cancellation via AbortSignal (user Esc/Ctrl+C).
+				// With shell:true on Windows, child.kill() only kills the cmd.exe
+				// wrapper, so kill the whole process tree via taskkill.
+				const killChild = () => {
+					if (process.platform === "win32" && child.pid) {
+						spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+					} else {
+						child.kill();
+					}
+				};
 				if (signal && !signal.aborted) {
-					signal.addEventListener("abort", () => child.kill(), { once: true });
+					signal.addEventListener("abort", killChild, { once: true });
 				}
 			});
 				const elapsed = Date.now() - startTime;
@@ -444,6 +461,8 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 					content: [{ type: "text", text: `Advisor call failed after ${elapsed}ms: ${msg}. Continue without advice.` }],
 					details: { error: "execution_failed", message: msg, callNumber: usesThisRun, stage: stageInfo.stage } as AdvisorDetails,
 				};
+			} finally {
+				clearInterval(ticker);
 			}
 		},
 
@@ -456,18 +475,29 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "(no advice)";
 
 			if (options.isPartial) {
-				return new Text(theme.fg("muted", `Advisor (${config.cliCommand})…`), 0, 0);
+				let header = theme.fg("toolTitle", theme.bold(`Advisor (${config.cliCommand})`)) + theme.fg("muted", " consulting…");
+				if (details?.stage) header += " " + theme.fg("muted", stageLabel(details.stage));
+				if (details?.pendingElapsedMs != null) {
+					header += theme.fg("dim", ` ${Math.round(details.pendingElapsedMs / 1000)}s`);
+				}
+				const box = new Box(1, 0, (t) => theme.bg("toolPendingBg", t));
+				box.addChild(new Text(header, 0, 0));
+				return box;
 			}
 
 			if (details?.error) {
-				return new Text(theme.fg("error", "Advisor unavailable: ") + theme.fg("dim", text), 0, 0);
+				const box = new Box(1, 0, (t) => theme.bg("toolErrorBg", t));
+				box.addChild(new Text(theme.fg("error", "Advisor unavailable: ") + theme.fg("dim", text), 0, 0));
+				return box;
 			}
 
 			const container = new Container();
 			let header = theme.fg("toolTitle", theme.bold(`Advisor (${config.cliCommand})`));
 			if (details?.stage) header += " " + theme.fg("muted", stageLabel(details.stage));
 			if (details?.callNumber) header += theme.fg("dim", ` #${details.callNumber}/${config.maxUsesPerRun}`);
-			container.addChild(new Text(header, 0, 0));
+			const headerBox = new Box(1, 0, (t) => theme.bg("toolSuccessBg", t));
+			headerBox.addChild(new Text(header, 0, 0));
+			container.addChild(headerBox);
 			container.addChild(new Spacer(1));
 
 			if (options.expanded) {
