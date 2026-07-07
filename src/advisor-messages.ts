@@ -2,7 +2,7 @@ import type { ExecutorSignals } from "./advisor-signals.ts";
 
 type MessageContent = string | Array<{ type?: string; text?: string; [key: string]: unknown }> | unknown;
 
-type AdvisorMessage = {
+export type AdvisorMessage = {
 	role: string;
 	content?: MessageContent;
 	timestamp?: number;
@@ -75,13 +75,8 @@ function buildSignalsBlock(signals: ExecutorSignals): string {
 - Recent failures: ${rf}`;
 }
 
-export function buildAdvisorMessages(
-	branch: SessionEntryLike[],
-	stageInfo: AdvisorStageInfoLike,
-	recentToolActivity: string,
-	maxMessages: number,
-	signals?: ExecutorSignals,
-): AdvisorMessage[] {
+/** Summarize the session branch into the advisor-facing transcript (deterministic per message, no truncation window). */
+export function buildAdvisorTranscript(branch: SessionEntryLike[]): AdvisorMessage[] {
 	const transcript: AdvisorMessage[] = [];
 
 	for (const entry of branch) {
@@ -105,11 +100,19 @@ export function buildAdvisorMessages(
 		}
 	}
 
-	if (transcript.length === 0) return [];
+	return transcript;
+}
 
-	// Stage, signals, and recent activity are the freshest evidence, so they go
-	// in the closing message where the advisor's attention is strongest — not at
-	// the head of a long transcript.
+/**
+ * Stage, signals, and recent activity are the freshest evidence, so they go
+ * in the closing message where the advisor's attention is strongest — not at
+ * the head of a long transcript.
+ */
+export function buildClosingContextMessage(
+	stageInfo: AdvisorStageInfoLike,
+	recentToolActivity: string,
+	signals?: ExecutorSignals,
+): AdvisorMessage {
 	const contextBlocks: string[] = [buildContextPolicy()];
 	contextBlocks.push(`Current advisory stage: ${stageInfo.stage}`);
 	if (stageInfo.directive) contextBlocks.push(`Stage objective: ${stageInfo.directive}`);
@@ -118,15 +121,16 @@ export function buildAdvisorMessages(
 	contextBlocks.push(recentToolActivity ? `Recent tool activity:\n${recentToolActivity}` : "Recent tool activity: none yet");
 	contextBlocks.push("Provide your advisory assessment now based on the transcript and the context above.");
 
-	const closingContextMessage: AdvisorMessage = {
+	return {
 		role: "user",
 		content: contextBlocks.join("\n\n"),
 		timestamp: Date.now(),
 	};
+}
 
-	if (transcript.length + 1 <= maxMessages) {
-		return [...transcript, closingContextMessage];
-	}
+/** Bound a transcript to maxMessages by keeping the task framing and the most recent evidence. */
+export function truncateTranscript(transcript: AdvisorMessage[], maxMessages: number): AdvisorMessage[] {
+	if (transcript.length + 1 <= maxMessages) return transcript;
 
 	const keepFirst = 2;
 	const keepLast = Math.max(1, maxMessages - keepFirst - 2);
@@ -137,5 +141,18 @@ export function buildAdvisorMessages(
 		timestamp: Date.now(),
 	};
 
-	return [...transcript.slice(0, keepFirst), omittedMessage, ...transcript.slice(-keepLast), closingContextMessage];
+	return [...transcript.slice(0, keepFirst), omittedMessage, ...transcript.slice(-keepLast)];
+}
+
+export function buildAdvisorMessages(
+	branch: SessionEntryLike[],
+	stageInfo: AdvisorStageInfoLike,
+	recentToolActivity: string,
+	maxMessages: number,
+	signals?: ExecutorSignals,
+): AdvisorMessage[] {
+	const transcript = buildAdvisorTranscript(branch);
+	if (transcript.length === 0) return [];
+	const closingContextMessage = buildClosingContextMessage(stageInfo, recentToolActivity, signals);
+	return [...truncateTranscript(transcript, maxMessages), closingContextMessage];
 }

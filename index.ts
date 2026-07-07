@@ -48,7 +48,12 @@ import {
 	type CliSettings,
 	type NormalizedConfig,
 } from "./src/advisor-config.ts";
-import { buildAdvisorMessages } from "./src/advisor-messages.ts";
+import {
+	buildAdvisorTranscript,
+	buildClosingContextMessage,
+	truncateTranscript,
+	type AdvisorMessage,
+} from "./src/advisor-messages.ts";
 import {
 	buildExecutorSignals,
 	detectStage,
@@ -64,6 +69,8 @@ import { Type } from "typebox";
 interface AdvisorUsage {
 	elapsedMs: number;
 	cliCommand: string;
+	/** True when this consultation resumed the advisor's previous CLI session (incremental context). */
+	resumed?: boolean;
 }
 
 interface AdvisorDetails {
@@ -75,9 +82,69 @@ interface AdvisorDetails {
 	pendingElapsedMs?: number;
 }
 
-const CLI_DEFS: Record<CliName, { baseArgs: string[]; jsonl: boolean }> = {
-	codex:  { baseArgs: ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"], jsonl: true },
-	claude: { baseArgs: ["-p"], jsonl: false },
+interface CliOutput {
+	text: string;
+	/** Session/thread id reported by the CLI, used to resume on the next consultation. */
+	sessionId?: string;
+}
+
+interface CliDef {
+	buildArgs(settings: CliSettings, resumeSessionId?: string): string[];
+	parseOutput(rawOutput: string): CliOutput;
+}
+
+const CLI_DEFS: Record<CliName, CliDef> = {
+	codex: {
+		buildArgs(settings, resumeSessionId) {
+			const args = resumeSessionId ? ["exec", "resume", resumeSessionId] : ["exec"];
+			args.push("--json", "--sandbox", "read-only", "--skip-git-repo-check");
+			if (settings.model) args.push("--model", settings.model);
+			if (settings.reasoningEffort) args.push("-c", `model_reasoning_effort=${settings.reasoningEffort}`);
+			args.push("-");
+			return args;
+		},
+		parseOutput(rawOutput) {
+			let text = "";
+			let sessionId: string | undefined;
+			for (const line of rawOutput.trim().split("\n")) {
+				try {
+					const event = JSON.parse(line);
+					if (typeof event.thread_id === "string" && event.type === "thread.started") {
+						sessionId = event.thread_id;
+					}
+					if (event.type === "item.completed" && event.item?.type === "agent_message") {
+						text = event.item.text || "";
+					}
+				} catch {
+					continue;
+				}
+			}
+			return { text: text || rawOutput.trim(), sessionId };
+		},
+	},
+	claude: {
+		buildArgs(settings, resumeSessionId) {
+			const args = ["-p", "--output-format", "json"];
+			if (resumeSessionId) args.push("--resume", resumeSessionId);
+			if (settings.model) args.push("--model", settings.model);
+			if (settings.reasoningEffort) args.push("--effort", settings.reasoningEffort);
+			return args;
+		},
+		parseOutput(rawOutput) {
+			try {
+				const parsed = JSON.parse(rawOutput.trim());
+				if (parsed && typeof parsed === "object") {
+					return {
+						text: typeof parsed.result === "string" ? parsed.result : "",
+						sessionId: typeof parsed.session_id === "string" ? parsed.session_id : undefined,
+					};
+				}
+			} catch {
+				// Not JSON (older CLI or unexpected output) — fall through to raw text.
+			}
+			return { text: rawOutput.trim() };
+		},
+	},
 };
 
 const CLI_DEFAULT_LABEL = "(CLI default)";
@@ -128,26 +195,12 @@ function saveConfig(config: AdvisorConfig): void {
 	writeFileSync(path, JSON.stringify(config, null, 2), "utf-8");
 }
 
-function getCliArgs(config: AdvisorConfig): string[] {
-	const cli = config.cliCommand;
-	const settings = config.clis[cli];
-	const args = [...CLI_DEFS[cli].baseArgs];
-
-	if (settings.model) {
-		args.unshift("--model", settings.model);
-	}
-
-	if (settings.reasoningEffort) {
-		args.push(...(cli === "codex"
-			? ["-c", `model_reasoning_effort=${settings.reasoningEffort}`]
-			: ["--effort", settings.reasoningEffort]));
-	}
-
-	return args;
+function getCliArgs(config: AdvisorConfig, resumeSessionId?: string): string[] {
+	return CLI_DEFS[config.cliCommand].buildArgs(config.clis[config.cliCommand], resumeSessionId);
 }
 
-function getCliString(config: AdvisorConfig): string {
-	return [config.cliCommand, ...getCliArgs(config)].join(" ");
+function getCliString(config: AdvisorConfig, resumeSessionId?: string): string {
+	return [config.cliCommand, ...getCliArgs(config, resumeSessionId)].join(" ");
 }
 
 const STAGE_LABELS: Record<AdvisorStage, string> = {
@@ -219,47 +272,108 @@ function buildPreview(text: string, lines: number): { preview: string; truncated
 	return { preview: `${split.slice(0, lines).join("\n")}\n…`, truncated: true };
 }
 
-function parseJsonlOutput(rawOutput: string): string {
-	const lines = rawOutput.trim().split("\n");
-	for (const line of lines) {
-		try {
-			const event = JSON.parse(line);
-			if (event.type === "item.completed" && event.item?.type === "agent_message") {
-				return event.item.text || "";
+function renderMessagesText(advisorMessages: AdvisorMessage[]): string {
+	return advisorMessages
+		.map((m) => {
+			const role = m?.role === "assistant" ? "Assistant" : "User";
+			let text = "";
+			if (Array.isArray(m?.content)) {
+				text = (m.content as Array<{ type?: string; text?: string }>)
+					.filter((c) => c.type === "text")
+					.map((c) => c.text)
+					.join("\n");
+			} else if (typeof m?.content === "string") {
+				text = m.content;
 			}
-		} catch {
-			continue;
-		}
-	}
-	// Fallback: return raw output trimmed
-	return rawOutput.trim();
+			return `=== ${role} ===\n${text}`;
+		})
+		.join("\n\n");
 }
 
-function buildFullPromptText(advisorPrompt: string, advisorMessages: unknown[]): string {
-	let result = `=== User ===\n${advisorPrompt}`;
+function buildFullPromptText(advisorPrompt: string, advisorMessages: AdvisorMessage[]): string {
+	return `=== User ===\n${advisorPrompt}\n\n${renderMessagesText(advisorMessages)}`;
+}
 
-	for (const msg of advisorMessages) {
-		const m = msg as { role?: string; content?: unknown };
-		const role = m?.role === "assistant" ? "Assistant" : "User";
-		let text = "";
-		if (Array.isArray(m?.content)) {
-			text = (m.content as Array<{ type?: string; text?: string }>)
-				.filter((c) => c.type === "text")
-				.map((c) => c.text)
-				.join("\n");
-		} else if (typeof m?.content === "string") {
-			text = m.content;
+const RESUME_PROMPT_HEADER = `The consultation continues in this same advisory session. Below is the executor transcript activity SINCE your previous advice, followed by the current stage context. Factor in your earlier advice — note what the executor did or did not act on.`;
+
+function buildResumePromptText(deltaMessages: AdvisorMessage[]): string {
+	return `${RESUME_PROMPT_HEADER}\n\n${renderMessagesText(deltaMessages)}`;
+}
+
+/**
+ * Tracks the external CLI session shared by consultations within one pi
+ * session, so repeat calls resume it and send only the transcript delta —
+ * keeping the provider-side KV/prompt cache warm instead of replaying the
+ * full transcript as a brand-new conversation each time.
+ */
+interface AdvisorCliSession {
+	/** cli|model|effort — a settings change invalidates the session. */
+	key: string;
+	sessionId: string;
+	/** Transcript messages already shown to this session. */
+	sentCount: number;
+	/** Fingerprint of transcript[0], to detect branch switches/compaction rewrites. */
+	firstMessageMark: string;
+}
+
+function messageMark(msg: AdvisorMessage): string {
+	return JSON.stringify(msg.content ?? "").slice(0, 200);
+}
+
+function sessionKey(config: AdvisorConfig): string {
+	const settings = config.clis[config.cliCommand];
+	return [config.cliCommand, settings.model ?? "", settings.reasoningEffort ?? ""].join("|");
+}
+
+function runCliProcess(cliString: string, input: string, timeoutMs: number, signal: AbortSignal | undefined): Promise<string> {
+	return new Promise<string>((resolve, reject) => {
+		const [cmd, ...args] = cliString.split(/\s+/).filter(Boolean);
+		const child = spawn(cmd, args, {
+			stdio: ["pipe", "pipe", "pipe"],
+			timeout: timeoutMs,
+			shell: true,
+		});
+
+		let stdout = "";
+		let stderr = "";
+		child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
+		child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
+
+		child.on("error", (err) => reject(err));
+		child.on("close", (code) => {
+			if (code === 0) {
+				resolve(stdout);
+			} else {
+				const errMsg = (stderr || stdout || `exit code ${code}`).slice(0, 500);
+				reject(new Error(`Process exited with code ${code}: ${errMsg}`));
+			}
+		});
+
+		// Pipe prompt to the CLI's stdin
+		child.stdin?.write(input);
+		child.stdin?.end();
+
+		// Allow cancellation via AbortSignal (user Esc/Ctrl+C).
+		// With shell:true on Windows, child.kill() only kills the cmd.exe
+		// wrapper, so kill the whole process tree via taskkill.
+		const killChild = () => {
+			if (process.platform === "win32" && child.pid) {
+				spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+			} else {
+				child.kill();
+			}
+		};
+		if (signal && !signal.aborted) {
+			signal.addEventListener("abort", killChild, { once: true });
 		}
-		result += `\n\n=== ${role} ===\n${text}`;
-	}
-
-	return result;
+	});
 }
 
 export default function advisorExtension(pi: ExtensionAPI) {
 	let config = loadConfig().config;
 	let usesThisRun = 0;
 	let runToolEvents: RunToolEvent[] = [];
+	let cliSession: AdvisorCliSession | undefined;
 
 	// Catalog discovery is async (claude runs `claude --help`); cache per session.
 	const catalogPromises: Partial<Record<CliName, Promise<CliCatalog>>> = {};
@@ -302,6 +416,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		cliSession = undefined;
 		const { config: loaded, notes } = loadConfig();
 		config = loaded;
 		updateToolRegistration();
@@ -368,29 +483,36 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			const recentToolActivity = buildRecentToolActivity(runToolEvents);
 			const branch = ctx.sessionManager.getBranch();
 			const signals = buildExecutorSignals(runToolEvents);
-			const advisorMessages = buildAdvisorMessages(
-				branch,
-				{ ...stageInfo, directive: stageDirective(stageInfo.stage) },
-				recentToolActivity,
-				config.maxContextMessages,
-				signals,
-			);
-			if (advisorMessages.length === 0) {
+			const transcript = buildAdvisorTranscript(branch);
+			if (transcript.length === 0) {
 				return {
 					content: [{ type: "text", text: "No conversation context available for advisor. Continue without advice." }],
 					details: { error: "no_context", callNumber: usesThisRun, stage: stageInfo.stage } as AdvisorDetails,
 				};
 			}
+			const closingContextMessage = buildClosingContextMessage(
+				{ ...stageInfo, directive: stageDirective(stageInfo.stage) },
+				recentToolActivity,
+				signals,
+			);
 
 			// Only count uses once all preconditions passed and a real CLI call is about to happen.
 			usesThisRun++;
 
-			const executorSystemPrompt = ctx.getSystemPrompt();
-			const advisorPrompt = buildAdvisorPrompt(executorSystemPrompt, buildActiveToolsSummary(pi));
+			// Resume the previous advisor CLI session when the transcript is a pure
+			// extension of what it already saw — then only the delta is sent, and the
+			// provider prompt cache stays warm across consultations.
+			const key = sessionKey(config);
+			const resumable = cliSession !== undefined
+				&& cliSession.key === key
+				&& transcript.length >= cliSession.sentCount
+				&& messageMark(transcript[0]) === cliSession.firstMessageMark;
 
-			const cliString = getCliString(config);
-			const useJsonl = CLI_DEFS[config.cliCommand].jsonl;
-			const fullPromptText = buildFullPromptText(advisorPrompt, advisorMessages);
+			const buildFreshPrompt = (): string => {
+				const advisorPrompt = buildAdvisorPrompt(ctx.getSystemPrompt(), buildActiveToolsSummary(pi));
+				return buildFullPromptText(advisorPrompt, [...truncateTranscript(transcript, config.maxContextMessages), closingContextMessage]);
+			};
+
 			const startTime = Date.now();
 			// Heartbeat so the TUI shows a live "consulting…" box with elapsed time.
 			const tick = () => onUpdate?.({
@@ -399,55 +521,42 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 			});
 			tick();
 			const ticker = setInterval(tick, 1000);
+			let cliString = "";
 			try {
-			const rawOutput = await new Promise<string>((resolve, reject) => {
-				const [cmd, ...args] = cliString.split(/\s+/).filter(Boolean);
-				const child = spawn(cmd, args, {
-					stdio: ["pipe", "pipe", "pipe"],
-					timeout: config.timeoutMs,
-					shell: true,
-				});
-
-				let stdout = "";
-				let stderr = "";
-				child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
-				child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
-
-				child.on("error", (err) => reject(err));
-				child.on("close", (code) => {
-					if (code === 0) {
-						resolve(stdout);
-					} else {
-						const errMsg = (stderr || stdout || `exit code ${code}`).slice(0, 500);
-						reject(new Error(`Process exited with code ${code}: ${errMsg}`));
+				let resumed = resumable;
+				let rawOutput: string;
+				if (resumable && cliSession) {
+					cliString = getCliString(config, cliSession.sessionId);
+					const deltaPrompt = buildResumePromptText([...transcript.slice(cliSession.sentCount), closingContextMessage]);
+					try {
+						rawOutput = await runCliProcess(cliString, deltaPrompt, config.timeoutMs, signal);
+					} catch (resumeErr) {
+						if (signal?.aborted) throw resumeErr;
+						// Stale/expired session (CLI restarted, session GC'd, …) — fall back to a fresh one.
+						cliSession = undefined;
+						resumed = false;
+						cliString = getCliString(config);
+						rawOutput = await runCliProcess(cliString, buildFreshPrompt(), config.timeoutMs, signal);
 					}
-				});
-
-				// Pipe prompt to the CLI's stdin
-				child.stdin?.write(fullPromptText);
-				child.stdin?.end();
-
-				// Allow cancellation via AbortSignal (user Esc/Ctrl+C).
-				// With shell:true on Windows, child.kill() only kills the cmd.exe
-				// wrapper, so kill the whole process tree via taskkill.
-				const killChild = () => {
-					if (process.platform === "win32" && child.pid) {
-						spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
-					} else {
-						child.kill();
-					}
-				};
-				if (signal && !signal.aborted) {
-					signal.addEventListener("abort", killChild, { once: true });
+				} else {
+					cliSession = undefined;
+					cliString = getCliString(config);
+					rawOutput = await runCliProcess(cliString, buildFreshPrompt(), config.timeoutMs, signal);
 				}
-			});
 				const elapsed = Date.now() - startTime;
 
-				const adviceText = useJsonl ? parseJsonlOutput(rawOutput) : rawOutput.trim();
+				const { text: adviceText, sessionId } = CLI_DEFS[config.cliCommand].parseOutput(rawOutput);
+
+				// Claude mints a new session id on every resume; codex keeps the thread
+				// id stable. Always store the latest id reported by the CLI.
+				cliSession = sessionId
+					? { key, sessionId, sentCount: transcript.length, firstMessageMark: messageMark(transcript[0]) }
+					: undefined;
 
 				const usage: AdvisorUsage = {
 					elapsedMs: elapsed,
 					cliCommand: config.cliCommand,
+					resumed,
 				};
 
 				if (!adviceText) {
@@ -528,7 +637,7 @@ The advisor sees the conversation transcript, your system prompt, and recent too
 					: `${elapsed}ms`;
 				container.addChild(
 					new Text(
-						theme.fg("dim", `${details.usage.cliCommand} · ${elapsedStr}`),
+						theme.fg("dim", `${details.usage.cliCommand} · ${elapsedStr}${details.usage.resumed ? " · resumed" : ""}`),
 						0,
 						0,
 					),

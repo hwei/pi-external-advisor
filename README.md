@@ -100,8 +100,22 @@ If the stored config turns out invalid at session start (e.g. a model was remove
 1. The executor calls `advisor({ stage })` with an optional stage hint
 2. pi-external-advisor curates the conversation transcript (stage detection, tool activity summary, executor signals)
 3. The curated context is piped via stdin to the external CLI
-4. The CLI's response (JSONL or plain text) is parsed and returned as advice
+4. The CLI's response (JSON/JSONL) is parsed and returned as advice
 5. The executor receives a verdict (`On track` / `Course-correct` / `Not done yet`) + action items
+
+### Session resume (KV-cache friendly)
+
+The first consultation in a pi session starts a fresh CLI session and records its id
+(`session_id` from `claude -p --output-format json`, `thread_id` from `codex exec --json`).
+Subsequent consultations resume that session (`claude -p --resume <id>` /
+`codex exec resume <id>`) and send **only the transcript delta** since the last call, so
+the provider-side prompt/KV cache stays warm instead of replaying the full transcript as a
+brand-new conversation each time.
+
+The session is dropped and a fresh one started automatically when:
+- the CLI, model, or reasoning effort changes
+- the pi transcript is no longer a pure extension of what the advisor saw (branch switch, compaction)
+- resuming fails (expired/GC'd session) — the call transparently retries fresh
 
 ---
 

@@ -1,3 +1,20 @@
+## [0.7.0] - 2026-07-07
+
+### Added
+- Session resume across consultations: the advisor now reuses one external CLI session per
+  pi session (`claude -p --resume <session_id>` / `codex exec resume <thread_id>`) and sends
+  only the transcript delta since the previous call, keeping the provider prompt/KV cache
+  warm. Falls back to a fresh session transparently when the settings change, the transcript
+  diverges (branch switch/compaction), or resuming fails.
+- The advisor result footer shows the CLI and elapsed time as before; `advisor-usage` entries
+  now record whether the call resumed a session (`resumed`).
+
+### Changed
+- Both CLIs now run in structured output mode (`claude -p --output-format json`,
+  `codex exec --json`) so the session/thread id can be captured; plain-text output is still
+  accepted as a fallback when parsing fails.
+- Model/effort flags are passed after the `exec` subcommand for codex (`codex exec --model …`).
+
 ## [0.6.0] - 2026-07-03
 
 ### Added

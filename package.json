@@ -1,6 +1,6 @@
 {
   "name": "pi-external-advisor",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Pi extension that replaces pi's built-in LLM provider with an external agent CLI (Codex CLI or Claude CLI) for advisor consultation.",
   "type": "module",
   "repository": {
